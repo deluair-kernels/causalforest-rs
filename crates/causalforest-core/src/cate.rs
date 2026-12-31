@@ -1,0 +1,890 @@
+//! Stata 19 `cate` cross-fitted estimators (`PO`, `AIPW`, `DR-learner`, `R-learner`),
+//! Chernozhukov et al. (2018) `BLP`, `test_calibration`, `GATES`, `CLAN`,
+//! and Yadlowsky et al. (2025) `RATE` (`AUTOC` / `QINI` / `TOC`).
+
+use crate::error::{CausalForestError, Result};
+use crate::grf::{
+    influence_std_error, AteEstimate, CausalForest, CausalForestOptions, TargetSample,
+};
+use crate::linalg::{spd_inv, weighted_ols_sandwich, Mat};
+use crate::math::{chi2_sf, mean, std_dev, two_sided_normal_p, Rng};
+use crate::ranger::RegressionForest;
+use crate::tree::{ClusterIndex, ForestConfig};
+
+/// Cross-fitted heterogeneous treatment-effect estimator (`Stata 19 cate` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CateMethod {
+    /// Cross-fitted Potential Outcomes (`T-learner`: separate outcome forests on treated and control).
+    Po,
+    /// Cross-fitted Augmented Inverse Probability Weighting (`AIPW` scores + CATE prediction).
+    Aipw,
+    /// Kennedy (2023) Doubly-Robust Learner (`DR-learner`: second-stage regression on AIPW scores).
+    DrLearner,
+    /// Robinson (1988) / Nie & Wager (2021) Residual-on-Residual `R-learner`.
+    RLearner,
+}
+
+/// Configuration for [`fit_cate`].
+#[derive(Debug, Clone)]
+pub struct CateConfig {
+    /// Estimation method (`Po`, `Aipw`, `DrLearner`, or `RLearner`).
+    pub method: CateMethod,
+    /// Number of cross-fitting folds (`K >= 2`, default `5`).
+    pub n_folds: usize,
+    /// Propensity score clipping floor/ceiling (`eps`, clips to `[eps, 1 - eps]`, default `0.02`).
+    pub propensity_clip: f64,
+    /// Base forest configuration used for nuisance and CATE forests.
+    pub forest: ForestConfig,
+}
+
+impl Default for CateConfig {
+    fn default() -> Self {
+        Self {
+            method: CateMethod::DrLearner,
+            n_folds: 5,
+            propensity_clip: 0.02,
+            forest: ForestConfig::default(),
+        }
+    }
+}
+
+/// Result of a Stata 19 `cate` estimation.
+#[derive(Debug, Clone)]
+pub struct CateResult {
+    /// Estimator used.
+    pub method: CateMethod,
+    /// Doubly-robust Average Treatment Effect summary + per-unit `dr_scores`.
+    pub ate: AteEstimate,
+    /// Predicted individual CATEs `tau_hat(X_i)` (`n_obs`).
+    pub cate_hat: Vec<f64>,
+    /// Per-unit CATE standard errors (`n_obs`; `NaN` when not applicable).
+    pub cate_se: Vec<f64>,
+    /// Cross-fitted conditional mean under control `mu_0(X_i)`.
+    pub mu0_hat: Vec<f64>,
+    /// Cross-fitted conditional mean under treatment `mu_1(X_i)`.
+    pub mu1_hat: Vec<f64>,
+    /// Cross-fitted propensity score `e_hat(X_i)`.
+    pub e_hat: Vec<f64>,
+    /// Cross-fitted marginal outcome `m_hat(X_i)`.
+    pub m_hat: Vec<f64>,
+}
+
+/// Fits a cross-fitted Stata 19 `cate` estimator (`PO`, `AIPW`, `DR-learner`, or `R-learner`).
+pub fn fit_cate(
+    x: &[Vec<f64>],
+    y: &[f64],
+    w: &[f64],
+    cfg: CateConfig,
+    clusters: Option<&[i64]>,
+) -> Result<CateResult> {
+    let n = x.len();
+    if n < 10 || y.len() != n || w.len() != n {
+        return Err(CausalForestError::InvalidInput(
+            "invalid dimensions or insufficient sample size (n >= 10) for CATE".to_string(),
+        ));
+    }
+    if cfg.n_folds < 2 || cfg.n_folds > n {
+        return Err(CausalForestError::InvalidInput(format!(
+            "n_folds {} must be in [2, n]",
+            cfg.n_folds
+        )));
+    }
+    for (i, &wi) in w.iter().enumerate() {
+        if (!wi.is_finite() || ((wi - 0.0).abs() > 1e-9 && (wi - 1.0).abs() > 1e-9))
+            && cfg.method != CateMethod::RLearner
+        {
+            return Err(CausalForestError::InvalidInput(format!(
+                "binary treatment (0/1) required for {:?}; got w[{i}] = {wi}",
+                cfg.method
+            )));
+        }
+    }
+
+    let cluster_idx = match clusters {
+        Some(c) => Some(ClusterIndex::from_ids(c, n)?),
+        None => None,
+    };
+
+    // Deterministic K-fold assignment (cluster-stratified when clusters provided)
+    let fold_of = assign_folds(n, cfg.n_folds, cfg.forest.seed, cluster_idx.as_ref());
+
+    let mut nuis_cfg = cfg.forest.clone();
+    nuis_cfg.ci_group_size = 1;
+    nuis_cfg.n_trees = cfg.forest.n_trees.clamp(50, 200);
+
+    let mut mu0_hat = vec![0.0; n];
+    let mut mu1_hat = vec![0.0; n];
+    let mut e_hat = vec![0.0; n];
+    let mut m_hat = vec![0.0; n];
+
+    let eps = cfg.propensity_clip.clamp(1e-4, 0.25);
+    let is_binary_w = w
+        .iter()
+        .all(|&wi| wi.abs() < 1e-9 || (wi - 1.0).abs() < 1e-9);
+
+    for k in 0..cfg.n_folds {
+        let mut train_x = Vec::new();
+        let mut train_y = Vec::new();
+        let mut train_w = Vec::new();
+        let mut train_x0 = Vec::new();
+        let mut train_y0 = Vec::new();
+        let mut train_x1 = Vec::new();
+        let mut train_y1 = Vec::new();
+        let mut test_idx = Vec::new();
+        let mut test_x = Vec::new();
+
+        for i in 0..n {
+            if fold_of[i] == k {
+                test_idx.push(i);
+                test_x.push(x[i].clone());
+            } else {
+                train_x.push(x[i].clone());
+                train_y.push(y[i]);
+                train_w.push(w[i]);
+                if w[i] < 0.5 {
+                    train_x0.push(x[i].clone());
+                    train_y0.push(y[i]);
+                } else {
+                    train_x1.push(x[i].clone());
+                    train_y1.push(y[i]);
+                }
+            }
+        }
+        if test_idx.is_empty() {
+            continue;
+        }
+
+        let mut fc = nuis_cfg.clone();
+        fc.seed = cfg.forest.seed.wrapping_add(1000 + k as u64);
+        let rf_w = RegressionForest::fit(&train_x, &train_w, fc.clone(), None)?;
+        let pw = rf_w.predict(&test_x, false)?.predictions;
+
+        let mut fm = nuis_cfg.clone();
+        fm.seed = cfg.forest.seed.wrapping_add(2000 + k as u64);
+        let rf_m = RegressionForest::fit(&train_x, &train_y, fm, None)?;
+        let pm = rf_m.predict(&test_x, false)?.predictions;
+
+        let p0 = if train_x0.len() >= 4 {
+            let mut f0 = nuis_cfg.clone();
+            f0.seed = cfg.forest.seed.wrapping_add(3000 + k as u64);
+            let rf0 = RegressionForest::fit(&train_x0, &train_y0, f0, None)?;
+            rf0.predict(&test_x, false)?.predictions
+        } else {
+            vec![mean(&train_y0); test_x.len()]
+        };
+
+        let p1 = if train_x1.len() >= 4 {
+            let mut f1 = nuis_cfg.clone();
+            f1.seed = cfg.forest.seed.wrapping_add(4000 + k as u64);
+            let rf1 = RegressionForest::fit(&train_x1, &train_y1, f1, None)?;
+            rf1.predict(&test_x, false)?.predictions
+        } else {
+            vec![mean(&train_y1); test_x.len()]
+        };
+
+        for (pos, &i) in test_idx.iter().enumerate() {
+            e_hat[i] = if is_binary_w {
+                pw[pos].clamp(eps, 1.0 - eps)
+            } else {
+                pw[pos]
+            };
+            m_hat[i] = pm[pos];
+            mu0_hat[i] = p0[pos];
+            mu1_hat[i] = p1[pos];
+        }
+    }
+
+    // Construct cross-fitted AIPW doubly-robust scores
+    let mut dr_scores = vec![0.0; n];
+    if is_binary_w {
+        for i in 0..n {
+            let ei = e_hat[i];
+            let wi = w[i];
+            dr_scores[i] = (mu1_hat[i] - mu0_hat[i]) + (wi / ei) * (y[i] - mu1_hat[i])
+                - ((1.0 - wi) / (1.0 - ei)) * (y[i] - mu0_hat[i]);
+        }
+    }
+
+    let (cate_hat, cate_se) = match cfg.method {
+        CateMethod::Po | CateMethod::Aipw => {
+            let est: Vec<f64> = (0..n).map(|i| mu1_hat[i] - mu0_hat[i]).collect();
+            (est, vec![f64::NAN; n])
+        }
+        CateMethod::DrLearner => {
+            // Stage 2: Fit honest RegressionForest on (X, Gamma_AIPW) and report OOB predictions + BLB SEs
+            let mut s2_cfg = cfg.forest.clone();
+            s2_cfg.seed = cfg.forest.seed.wrapping_add(5000);
+            let rf_dr = RegressionForest::fit(x, &dr_scores, s2_cfg, clusters)?;
+            let pred_full = rf_dr.predict(x, cfg.forest.ci_group_size >= 2)?;
+            // Use OOB for point estimate when finite, fallback to full prediction
+            let mut c_hat = Vec::with_capacity(n);
+            for i in 0..n {
+                c_hat.push(if rf_dr.oob_predictions[i].is_finite() {
+                    rf_dr.oob_predictions[i]
+                } else {
+                    pred_full.predictions[i]
+                });
+            }
+            (c_hat, pred_full.std_errors)
+        }
+        CateMethod::RLearner => {
+            let opts = CausalForestOptions {
+                forest: cfg.forest.clone(),
+                stabilize_splits: true,
+                y_hat: Some(m_hat.clone()),
+                w_hat: Some(e_hat.clone()),
+                nuisance_trees: 0,
+            };
+            let cf = CausalForest::fit(x, y, w, opts, clusters)?;
+            if !is_binary_w {
+                let ate = cf.average_treatment_effect(TargetSample::All)?;
+                dr_scores = ate.dr_scores;
+            } else {
+                // Recompute refined R-learner AIPW scores using tau_hat
+                for i in 0..n {
+                    let tau_i = if cf.oob_predictions[i].is_finite() {
+                        cf.oob_predictions[i]
+                    } else {
+                        0.0
+                    };
+                    let ei = e_hat[i];
+                    let resid = (y[i] - m_hat[i]) - (w[i] - ei) * tau_i;
+                    dr_scores[i] = tau_i + ((w[i] - ei) / (ei * (1.0 - ei))) * resid;
+                }
+            }
+            (cf.oob_predictions, cf.oob_std_errors)
+        }
+    };
+
+    let ate_est = mean(&dr_scores);
+    let psi: Vec<f64> = dr_scores.iter().map(|&g| g - ate_est).collect();
+    let ate_se = influence_std_error(&psi, cluster_idx.as_ref());
+    let z = if ate_se > 1e-15 {
+        ate_est / ate_se
+    } else {
+        0.0
+    };
+
+    Ok(CateResult {
+        method: cfg.method,
+        ate: AteEstimate {
+            estimate: ate_est,
+            std_error: ate_se,
+            z_stat: z,
+            p_value: two_sided_normal_p(z),
+            dr_scores,
+        },
+        cate_hat,
+        cate_se,
+        mu0_hat,
+        mu1_hat,
+        e_hat,
+        m_hat,
+    })
+}
+
+fn assign_folds(
+    n: usize,
+    n_folds: usize,
+    seed: u64,
+    clusters: Option<&ClusterIndex>,
+) -> Vec<usize> {
+    let mut rng = Rng::new(seed ^ 0x5555_AAAA_3333_CCCC);
+    let mut fold_of = vec![0usize; n];
+    if let Some(cl) = clusters {
+        let mut c_perm: Vec<usize> = (0..cl.members.len()).collect();
+        for i in (1..c_perm.len()).rev() {
+            let j = rng.gen_range(i + 1);
+            c_perm.swap(i, j);
+        }
+        for (pos, &c_idx) in c_perm.iter().enumerate() {
+            let f = pos % n_folds;
+            for &obs in &cl.members[c_idx] {
+                fold_of[obs] = f;
+            }
+        }
+    } else {
+        let perm = rng.sample_without_replacement(n, n);
+        for (pos, &obs) in perm.iter().enumerate() {
+            fold_of[obs] = pos % n_folds;
+        }
+    }
+    fold_of
+}
+
+// ============================================================================
+// BLP (Best Linear Projection) & test_calibration (Chernozhukov et al. 2018)
+// ============================================================================
+
+/// Single coefficient row in a BLP or calibration regression.
+#[derive(Debug, Clone)]
+pub struct RegressionTerm {
+    /// Term name (e.g., `"intercept"`, `"X0"`, `"mean.forest.prediction"`).
+    pub name: String,
+    /// OLS coefficient estimate.
+    pub estimate: f64,
+    /// HC1 or cluster-robust standard error.
+    pub std_error: f64,
+    /// z/t-statistic.
+    pub statistic: f64,
+    /// Two-sided normal p-value (or one-sided where labeled).
+    pub p_value: f64,
+}
+
+/// Result of [`best_linear_projection`].
+#[derive(Debug, Clone)]
+pub struct BlpResult {
+    /// Intercept + covariate projection terms.
+    pub terms: Vec<RegressionTerm>,
+    /// Joint Wald chi-square statistic testing all slope coefficients == 0.
+    pub wald_stat: f64,
+    /// Degrees of freedom for joint Wald test.
+    pub wald_df: usize,
+    /// Joint Wald p-value.
+    pub wald_p_value: f64,
+}
+
+/// Computes Best Linear Projection (BLP) of CATE by regressing doubly-robust scores `dr_scores`
+/// on `[1, covariates]` with HC1 or cluster-robust sandwich SEs.
+pub fn best_linear_projection(
+    dr_scores: &[f64],
+    covariates: &[Vec<f64>],
+    var_names: Option<&[String]>,
+    clusters: Option<&[i64]>,
+) -> Result<BlpResult> {
+    let n = dr_scores.len();
+    if n < 4 || covariates.len() != n {
+        return Err(CausalForestError::InvalidInput(
+            "BLP requires matching dr_scores and covariates with n >= 4".to_string(),
+        ));
+    }
+    let k = covariates[0].len();
+    let p = k + 1;
+    let mut flat = Vec::with_capacity(n * p);
+    for (i, row) in covariates.iter().enumerate() {
+        if row.len() != k {
+            return Err(CausalForestError::DimensionMismatch(format!(
+                "covariate row {i} len != {k}"
+            )));
+        }
+        flat.push(1.0);
+        flat.extend_from_slice(row);
+    }
+    let x_mat = Mat::from_vec(n, p, flat)?;
+    let fit = weighted_ols_sandwich(&x_mat, dr_scores, None, clusters)?;
+
+    let mut terms = Vec::with_capacity(p);
+    #[allow(clippy::needless_range_loop)]
+    for j in 0..p {
+        let name = if j == 0 {
+            "(Intercept)".to_string()
+        } else if let Some(names) = var_names {
+            names
+                .get(j - 1)
+                .cloned()
+                .unwrap_or_else(|| format!("X{}", j - 1))
+        } else {
+            format!("X{}", j - 1)
+        };
+        let se = fit.std_errors[j];
+        let stat = if se > 1e-15 { fit.coef[j] / se } else { 0.0 };
+        terms.push(RegressionTerm {
+            name,
+            estimate: fit.coef[j],
+            std_error: se,
+            statistic: stat,
+            p_value: two_sided_normal_p(stat),
+        });
+    }
+
+    // Joint Wald test on slopes 1..p
+    let (wald_stat, wald_p_value) = if k > 0 {
+        let mut sub_v = Mat::zeros(k, k);
+        for a in 0..k {
+            for b in 0..k {
+                sub_v.set(a, b, fit.vcov.get(a + 1, b + 1));
+            }
+        }
+        let inv_v = spd_inv(&sub_v)?;
+        let slopes = &fit.coef[1..p];
+        let tmp = inv_v.mul_vec(slopes)?;
+        let stat: f64 = slopes.iter().zip(tmp.iter()).map(|(a, b)| a * b).sum();
+        (stat.max(0.0), chi2_sf(stat.max(0.0), k))
+    } else {
+        (0.0, 1.0)
+    };
+
+    Ok(BlpResult {
+        terms,
+        wald_stat,
+        wald_df: k,
+        wald_p_value,
+    })
+}
+
+/// Result of [`test_calibration`] (Chernozhukov et al. 2018 / Athey-Tibshirani-Wager 2019).
+#[derive(Debug, Clone)]
+pub struct CalibrationResult {
+    /// Coefficient on `mean.forest.prediction` (ideal value = `1.0`).
+    pub mean_prediction: RegressionTerm,
+    /// Coefficient on `differential.forest.prediction` (`> 0` indicates true heterogeneity; one-sided p-value).
+    pub differential_prediction: RegressionTerm,
+}
+
+/// Runs the `grf::test_calibration` heterogeneity & calibration test on centered outcomes/treatments.
+pub fn test_calibration(
+    y_cent: &[f64],
+    w_cent: &[f64],
+    tau_hat: &[f64],
+    clusters: Option<&[i64]>,
+) -> Result<CalibrationResult> {
+    let n = y_cent.len();
+    if n < 5 || w_cent.len() != n || tau_hat.len() != n {
+        return Err(CausalForestError::InvalidInput(
+            "invalid lengths for test_calibration".to_string(),
+        ));
+    }
+    let valid: Vec<usize> = (0..n).filter(|&i| tau_hat[i].is_finite()).collect();
+    if valid.len() < 5 {
+        return Err(CausalForestError::InvalidInput(
+            "insufficient finite tau_hat predictions".to_string(),
+        ));
+    }
+    let tau_bar = valid.iter().map(|&i| tau_hat[i]).sum::<f64>() / valid.len() as f64;
+    let mut flat = Vec::with_capacity(valid.len() * 2);
+    let mut y_sub = Vec::with_capacity(valid.len());
+    let mut cl_sub = clusters.map(|_| Vec::with_capacity(valid.len()));
+
+    for &i in &valid {
+        let wc = w_cent[i];
+        flat.push(tau_bar * wc);
+        flat.push((tau_hat[i] - tau_bar) * wc);
+        y_sub.push(y_cent[i]);
+        if let (Some(src), Some(dst)) = (clusters, cl_sub.as_mut()) {
+            dst.push(src[i]);
+        }
+    }
+    let x_mat = Mat::from_vec(valid.len(), 2, flat)?;
+    let fit = weighted_ols_sandwich(&x_mat, &y_sub, None, cl_sub.as_deref())?;
+
+    let se0 = fit.std_errors[0];
+    let t0 = if se0 > 1e-15 { fit.coef[0] / se0 } else { 0.0 };
+    let se1 = fit.std_errors[1];
+    let t1 = if se1 > 1e-15 { fit.coef[1] / se1 } else { 0.0 };
+    // One-sided p-value for H1: differential_coef > 0
+    let p1_one_sided = crate::math::normal_cdf(-t1);
+
+    Ok(CalibrationResult {
+        mean_prediction: RegressionTerm {
+            name: "mean.forest.prediction".to_string(),
+            estimate: fit.coef[0],
+            std_error: se0,
+            statistic: t0,
+            p_value: crate::math::normal_cdf(-t0),
+        },
+        differential_prediction: RegressionTerm {
+            name: "differential.forest.prediction".to_string(),
+            estimate: fit.coef[1],
+            std_error: se1,
+            statistic: t1,
+            p_value: p1_one_sided,
+        },
+    })
+}
+
+// ============================================================================
+// GATES (Sorted Group Average Treatment Effects) & CLAN (Chernozhukov et al. 2018)
+// ============================================================================
+
+/// Single quantile group estimate in [`GatesResult`].
+#[derive(Debug, Clone)]
+pub struct GatesGroup {
+    /// Group index (`0` = lowest predicted CATE, `G - 1` = highest predicted CATE).
+    pub group: usize,
+    /// Number of observations in group.
+    pub n_obs: usize,
+    /// Mean predicted CATE within group.
+    pub mean_pred_cate: f64,
+    /// Group ATE point estimate (OLS on doubly-robust scores).
+    pub estimate: f64,
+    /// HC1 / cluster-robust standard error.
+    pub std_error: f64,
+    /// z-statistic.
+    pub z_stat: f64,
+    /// Two-sided p-value.
+    pub p_value: f64,
+}
+
+/// Result of Chernozhukov et al. (2018) Sorted Group Average Treatment Effects (`GATES`).
+#[derive(Debug, Clone)]
+pub struct GatesResult {
+    /// Per-group ATE estimates ordered from lowest to highest predicted CATE.
+    pub groups: Vec<GatesGroup>,
+    /// Difference `GATES[G-1] - GATES[0]` (Most-affected minus Least-affected).
+    pub most_minus_least: f64,
+    /// Standard error of `most_minus_least`.
+    pub most_minus_least_se: f64,
+    /// z-statistic of `most_minus_least`.
+    pub most_minus_least_z: f64,
+    /// Two-sided p-value of `most_minus_least`.
+    pub most_minus_least_p: f64,
+    /// Joint Wald chi-square statistic testing `H0: gamma_0 = gamma_1 = ... = gamma_{G-1}`.
+    pub heterogeneity_wald_stat: f64,
+    /// Joint Wald p-value (`df = G - 1`).
+    pub heterogeneity_wald_p: f64,
+}
+
+/// Assigns each observation into `n_groups` equal-sized quantile groups sorted ascending by `scores`.
+pub fn assign_quantile_groups(scores: &[f64], n_groups: usize) -> Result<Vec<usize>> {
+    let n = scores.len();
+    if n_groups < 2 || n < n_groups {
+        return Err(CausalForestError::InvalidInput(format!(
+            "n_groups ({n_groups}) must be >= 2 and <= n ({n})"
+        )));
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| scores[a].total_cmp(&scores[b]).then_with(|| a.cmp(&b)));
+    let mut groups = vec![0usize; n];
+    for (rank, &idx) in order.iter().enumerate() {
+        groups[idx] = (rank * n_groups) / n;
+    }
+    Ok(groups)
+}
+
+/// Computes Chernozhukov et al. (2018) `GATES` over `n_groups` sorted CATE quantiles.
+pub fn gates(
+    dr_scores: &[f64],
+    tau_hat: &[f64],
+    n_groups: usize,
+    clusters: Option<&[i64]>,
+) -> Result<GatesResult> {
+    let n = dr_scores.len();
+    if tau_hat.len() != n {
+        return Err(CausalForestError::DimensionMismatch(
+            "tau_hat len != dr_scores len".to_string(),
+        ));
+    }
+    let g_idx = assign_quantile_groups(tau_hat, n_groups)?;
+    let mut flat = vec![0.0; n * n_groups];
+    let mut counts = vec![0usize; n_groups];
+    let mut pred_sums = vec![0.0; n_groups];
+    for i in 0..n {
+        let g = g_idx[i];
+        flat[i * n_groups + g] = 1.0;
+        counts[g] += 1;
+        pred_sums[g] += tau_hat[i];
+    }
+    let x_mat = Mat::from_vec(n, n_groups, flat)?;
+    let fit = weighted_ols_sandwich(&x_mat, dr_scores, None, clusters)?;
+
+    let mut groups = Vec::with_capacity(n_groups);
+    for g in 0..n_groups {
+        let est = fit.coef[g];
+        let se = fit.std_errors[g];
+        let z = if se > 1e-15 { est / se } else { 0.0 };
+        groups.push(GatesGroup {
+            group: g,
+            n_obs: counts[g],
+            mean_pred_cate: pred_sums[g] / counts[g].max(1) as f64,
+            estimate: est,
+            std_error: se,
+            z_stat: z,
+            p_value: two_sided_normal_p(z),
+        });
+    }
+
+    let last = n_groups - 1;
+    let diff = fit.coef[last] - fit.coef[0];
+    let diff_var =
+        (fit.vcov.get(last, last) + fit.vcov.get(0, 0) - 2.0 * fit.vcov.get(0, last)).max(0.0);
+    let diff_se = diff_var.sqrt();
+    let diff_z = if diff_se > 1e-15 { diff / diff_se } else { 0.0 };
+
+    // Joint Wald contrast R * gamma = 0 where R_{j, j+1} = 1, R_{j, 0} = -1 for j = 1..G-1
+    let df = n_groups - 1;
+    let mut r_mat = Mat::zeros(df, n_groups);
+    let mut r_coef = Vec::with_capacity(df);
+    for j in 0..df {
+        r_mat.set(j, 0, -1.0);
+        r_mat.set(j, j + 1, 1.0);
+        r_coef.push(fit.coef[j + 1] - fit.coef[0]);
+    }
+    let rv = r_mat.mul_mat(&fit.vcov)?;
+    let mut rt = Mat::zeros(n_groups, df);
+    for i in 0..df {
+        for j in 0..n_groups {
+            rt.set(j, i, r_mat.get(i, j));
+        }
+    }
+    let rvr = rv.mul_mat(&rt)?;
+    let wald_stat = match spd_inv(&rvr) {
+        Ok(inv) => {
+            let tmp = inv.mul_vec(&r_coef)?;
+            r_coef
+                .iter()
+                .zip(tmp.iter())
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                .max(0.0)
+        }
+        Err(_) => 0.0,
+    };
+
+    Ok(GatesResult {
+        groups,
+        most_minus_least: diff,
+        most_minus_least_se: diff_se,
+        most_minus_least_z: diff_z,
+        most_minus_least_p: two_sided_normal_p(diff_z),
+        heterogeneity_wald_stat: wald_stat,
+        heterogeneity_wald_p: chi2_sf(wald_stat, df),
+    })
+}
+
+/// Classification Analysis (`CLAN`) row comparing covariate distributions across CATE groups.
+#[derive(Debug, Clone)]
+pub struct ClanVariable {
+    /// Covariate name.
+    pub name: String,
+    /// Group means (`n_groups`, ordered from least-affected `0` to most-affected `G-1`).
+    pub group_means: Vec<f64>,
+    /// Group sample standard deviations (`n_groups`).
+    pub group_stds: Vec<f64>,
+    /// Difference `group_means[G-1] - group_means[0]`.
+    pub top_minus_bottom: f64,
+    /// Welch two-sample SE of `top_minus_bottom`.
+    pub std_error: f64,
+    /// t/z-statistic of `top_minus_bottom`.
+    pub statistic: f64,
+    /// Two-sided p-value of `top_minus_bottom`.
+    pub p_value: f64,
+}
+
+/// Computes Chernozhukov et al. (2018) Classification Analysis (`CLAN`) across `n_groups` CATE quantiles.
+pub fn clan(
+    x: &[Vec<f64>],
+    tau_hat: &[f64],
+    n_groups: usize,
+    var_names: Option<&[String]>,
+) -> Result<Vec<ClanVariable>> {
+    let n = x.len();
+    if n < n_groups || tau_hat.len() != n {
+        return Err(CausalForestError::DimensionMismatch(
+            "x rows != tau_hat len for CLAN".to_string(),
+        ));
+    }
+    let p = x[0].len();
+    let g_idx = assign_quantile_groups(tau_hat, n_groups)?;
+    let mut group_obs = vec![Vec::new(); n_groups];
+    for (i, &g) in g_idx.iter().enumerate() {
+        group_obs[g].push(i);
+    }
+
+    let mut out = Vec::with_capacity(p);
+    #[allow(clippy::needless_range_loop)]
+    for j in 0..p {
+        let name = var_names
+            .and_then(|ns| ns.get(j).cloned())
+            .unwrap_or_else(|| format!("X{j}"));
+        let mut group_means = Vec::with_capacity(n_groups);
+        let mut group_stds = Vec::with_capacity(n_groups);
+        for obs in &group_obs {
+            let vals: Vec<f64> = obs.iter().map(|&i| x[i][j]).collect();
+            group_means.push(mean(&vals));
+            group_stds.push(std_dev(&vals));
+        }
+        let last = n_groups - 1;
+        let diff = group_means[last] - group_means[0];
+        let n0 = group_obs[0].len().max(1) as f64;
+        let n1 = group_obs[last].len().max(1) as f64;
+        let se = ((group_stds[0] * group_stds[0]) / n0
+            + (group_stds[last] * group_stds[last]) / n1)
+            .sqrt();
+        let stat = if se > 1e-15 { diff / se } else { 0.0 };
+        out.push(ClanVariable {
+            name,
+            group_means,
+            group_stds,
+            top_minus_bottom: diff,
+            std_error: se,
+            statistic: stat,
+            p_value: two_sided_normal_p(stat),
+        });
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// RATE / AUTOC / QINI & TOC Curve (Yadlowsky et al. 2025)
+// ============================================================================
+
+/// Weighting scheme for Rank-Weighted Average Treatment Effect (`RATE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateTarget {
+    /// Area Under TOC (`AUTOC` — uniform integral over treated fraction `q in (0, 1]`).
+    Autoc,
+    /// Qini coefficient (`integral q * TOC(q) dq`).
+    Qini,
+}
+
+/// Point on the Targeting Operator Characteristic (`TOC`) curve.
+#[derive(Debug, Clone)]
+pub struct TocPoint {
+    /// Top targeted population fraction `q in (0, 1]`.
+    pub q: f64,
+    /// `TOC(q) = E[Gamma_i | rank <= q] - E[Gamma_i]`.
+    pub toc: f64,
+}
+
+/// Result of [`rank_average_treatment_effect`].
+#[derive(Debug, Clone)]
+pub struct RateResult {
+    /// Target weighting (`Autoc` or `Qini`).
+    pub target: RateTarget,
+    /// Point estimate (`AUTOC` or `QINI`).
+    pub estimate: f64,
+    /// Bootstrap/cluster-bootstrap standard error.
+    pub std_error: f64,
+    /// z-statistic (`estimate / std_error`).
+    pub z_stat: f64,
+    /// Two-sided p-value.
+    pub p_value: f64,
+    /// Sampled `TOC(q)` curve points (`q in 0.05..=1.0`).
+    pub toc_curve: Vec<TocPoint>,
+}
+
+/// Computes Rank-Weighted Average Treatment Effect (`AUTOC` or `QINI`) + `TOC` curve and SEs
+/// (Yadlowsky, Fleming, Shah, Brunskill & Wager 2025).
+pub fn rank_average_treatment_effect(
+    dr_scores: &[f64],
+    priorities: &[f64],
+    target: RateTarget,
+    n_boot: usize,
+    clusters: Option<&[i64]>,
+    seed: u64,
+) -> Result<RateResult> {
+    let n = dr_scores.len();
+    if n < 5 || priorities.len() != n {
+        return Err(CausalForestError::InvalidInput(
+            "RATE requires matching dr_scores and priorities with n >= 5".to_string(),
+        ));
+    }
+    let cluster_idx = match clusters {
+        Some(c) => Some(ClusterIndex::from_ids(c, n)?),
+        None => None,
+    };
+
+    let (estimate, toc_curve) = compute_rate_and_toc(dr_scores, priorities, target, true);
+
+    let std_error = if n_boot >= 10 {
+        let mut rng = Rng::new(seed ^ 0xCAFE_BABE_1234_5678);
+        let mut boot_vals = Vec::with_capacity(n_boot);
+        let mut b_dr = Vec::with_capacity(n);
+        let mut b_pr = Vec::with_capacity(n);
+
+        for _ in 0..n_boot {
+            b_dr.clear();
+            b_pr.clear();
+            if let Some(ref cl) = cluster_idx {
+                let g = cl.members.len();
+                for _ in 0..g {
+                    let c_id = rng.gen_range(g);
+                    for &idx in &cl.members[c_id] {
+                        b_dr.push(dr_scores[idx]);
+                        b_pr.push(priorities[idx]);
+                    }
+                }
+            } else {
+                for _ in 0..n {
+                    let idx = rng.gen_range(n);
+                    b_dr.push(dr_scores[idx]);
+                    b_pr.push(priorities[idx]);
+                }
+            }
+            let (val, _) = compute_rate_and_toc(&b_dr, &b_pr, target, false);
+            boot_vals.push(val);
+        }
+        std_dev(&boot_vals)
+    } else {
+        0.0
+    };
+
+    let z = if std_error > 1e-15 {
+        estimate / std_error
+    } else {
+        0.0
+    };
+
+    Ok(RateResult {
+        target,
+        estimate,
+        std_error,
+        z_stat: z,
+        p_value: two_sided_normal_p(z),
+        toc_curve,
+    })
+}
+
+fn compute_rate_and_toc(
+    dr_scores: &[f64],
+    priorities: &[f64],
+    target: RateTarget,
+    build_toc: bool,
+) -> (f64, Vec<TocPoint>) {
+    let n = dr_scores.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    // Sort descending by priority score
+    order.sort_by(|&a, &b| priorities[b].total_cmp(&priorities[a]));
+
+    let grand_mean = mean(dr_scores);
+    // Average DR scores within exact priority ties so ordering within ties is invariant
+    let mut tied_gamma = vec![0.0; n];
+    let mut i = 0;
+    while i < n {
+        let p_val = priorities[order[i]];
+        let mut end = i + 1;
+        let mut sum_g = dr_scores[order[i]];
+        while end < n && (priorities[order[end]] - p_val).abs() <= 1e-15 {
+            sum_g += dr_scores[order[end]];
+            end += 1;
+        }
+        let avg_g = sum_g / (end - i) as f64;
+        for g in &mut tied_gamma[i..end] {
+            *g = avg_g;
+        }
+        i = end;
+    }
+
+    // Cumulative mean and exact AUTOC / QINI integral over k = 1..=n
+    let mut cum_sum = 0.0;
+    let mut est_sum = 0.0;
+    let nf = n as f64;
+    for (k_idx, &g) in tied_gamma.iter().enumerate() {
+        cum_sum += g;
+        let k = (k_idx + 1) as f64;
+        let toc_k = (cum_sum / k) - grand_mean;
+        match target {
+            RateTarget::Autoc => est_sum += toc_k / nf,
+            RateTarget::Qini => est_sum += (k / nf) * (toc_k / nf),
+        }
+    }
+
+    let mut toc_curve = Vec::new();
+    if build_toc {
+        let mut pref = Vec::with_capacity(n);
+        let mut acc = 0.0;
+        for &g in &tied_gamma {
+            acc += g;
+            pref.push(acc);
+        }
+        let steps = 20usize;
+        for s in 1..=steps {
+            let q = s as f64 / steps as f64;
+            let k = ((q * nf).ceil() as usize).clamp(1, n);
+            let toc_q = (pref[k - 1] / k as f64) - grand_mean;
+            toc_curve.push(TocPoint { q, toc: toc_q });
+        }
+    }
+
+    (est_sum, toc_curve)
+}

@@ -1,0 +1,43 @@
+{
+  "repo": "causalforest-rs",
+  "crate": "causalforest",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:57:47Z",
+  "primary_host": "m5",
+  "threads": 10,
+  "engines": {
+    "rust_m5": {
+      "median_ms": 2118.7,
+      "scale_ms_median": 2118.7,
+      "peak_rss_mib": 314.297,
+      "n_obs": 50000,
+      "p_features": 20,
+      "n_trees": 200,
+      "threads": 10
+    },
+    "python_m5": {
+      "median_ms": 10697.543,
+      "scale_ms_median": 10697.543,
+      "peak_rss_mib": 498.844,
+      "n_obs": 50000,
+      "p_features": 20,
+      "n_trees": 200,
+      "threads": 10
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 5.05
+  },
+  "parity": {
+    "max_abs_diff": 1.7763568394002505e-15,
+    "max_rel_diff": 1.5057947877729429e-16
+  },
+  "statistical_validation": {
+    "cate_oob_corr": 0.9852,
+    "cate_oob_rmse": 0.1246,
+    "blb_95_coverage": 0.92,
+    "iv_clate_corr": 0.7328,
+    "survival_oob_c_index": 0.7263,
+    "quantile_80_coverage": 0.887
+  }
+}
