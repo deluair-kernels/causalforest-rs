@@ -4,7 +4,7 @@
 #![warn(missing_docs)]
 
 use causalforest_core::{
-    best_linear_projection, binary_rewards_from_dr, clan, fit_cate, fit_policy_tree, gates,
+    best_linear_projection, binary_rewards_from_dr, fit_cate, fit_policy_tree, gates,
     rank_average_treatment_effect, test_calibration, CateConfig, CateMethod, CausalForest,
     CausalForestError, CausalForestOptions, CausalSurvivalForest, CausalSurvivalTarget,
     ClassificationForest, ColumnTable, ForestConfig, InstrumentalForest, JsonValue,
@@ -44,6 +44,7 @@ fn run() -> Result<()> {
         "local-linear" => cmd_local_linear(&opts),
         "regression" => cmd_regression(&opts),
         "classification" => cmd_classification(&opts),
+        "blp" => cmd_blp(&opts),
         "cate" => cmd_cate(&opts),
         "policy-tree" => cmd_policy_tree(&opts),
         "ingest" => cmd_ingest(&opts),
@@ -56,7 +57,8 @@ fn run() -> Result<()> {
 
 fn print_usage() {
     println!(
-        "causalforest 0.1.0 — Pure std Rust GRF, ranger, Stata 19 cate & Policy Trees\n\
+        "causalforest 0.1.0, Pure std Rust GRF, ranger, Stata 19 cate & Policy Trees\n\
+         CSV inputs: --x a,b --y outcome [--w treatment] [--z instrument] [--clusters id]\n\
          Subcommands:\n\
          \tcausal          Fit Honest Causal Forest (ATE/ATT/ATO, BLB/IJ SEs, BLP, GATES, CLAN, RATE)\n\
          \tmulti-arm       Fit Multi-Arm Causal Forest\n\
@@ -67,6 +69,7 @@ fn print_usage() {
          \tlocal-linear    Fit Friedberg et al. Local Linear Forest\n\
          \tregression      Fit Honest / Standard Regression Forest\n\
          \tclassification  Fit Classification / Probability Forest\n\
+         \tblp             Project scores (--y) onto features with --covariance hc1\n\
          \tcate            Fit Stata 19 cross-fitted cate (po, aipw, dr, r) + GATES/BLP/CLAN/RATE\n\
          \tpolicy-tree     Fit Athey-Wager (2021) exact depth-k Optimal Policy Tree\n\
          \tingest          Inspect CSV / Arrow IPC / Parquet file and optionally export Arrow IPC\n\
@@ -77,6 +80,9 @@ fn print_usage() {
 #[derive(Default)]
 struct Flags {
     input: Option<String>,
+    columns: BTreeMap<String, String>,
+    covariance: Option<String>,
+    summary: bool,
     out_arrow: Option<String>,
     trees: Option<usize>,
     threads: Option<usize>,
@@ -103,6 +109,17 @@ fn parse_flags(args: &[String]) -> Result<Flags> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--x" | "--y" | "--w" | "--z" | "--clusters" | "--dr_scores" => {
+                let flag = &args[i];
+                i += 1;
+                f.columns
+                    .insert(flag[2..].to_owned(), arg_val(args, i, flag)?);
+            }
+            "--covariance" => {
+                i += 1;
+                f.covariance = Some(arg_val(args, i, "--covariance")?);
+            }
+            "--summary" => f.summary = true,
             "--input" => {
                 i += 1;
                 f.input = Some(arg_val(args, i, "--input")?);
@@ -223,9 +240,81 @@ fn load_json(flags: &Flags) -> Result<JsonValue> {
         .input
         .as_deref()
         .ok_or_else(|| CausalForestError::InvalidInput("--input <path> is required".to_string()))?;
-    let raw = fs::read_to_string(path)
-        .map_err(|e| CausalForestError::IoError(format!("cannot read {path}: {e}")))?;
-    JsonValue::parse(&raw)
+    let mut doc = if path.to_ascii_lowercase().ends_with(".csv") {
+        let table = ColumnTable::read_path(Path::new(path))?;
+        let mut obj = BTreeMap::new();
+        for (key, name) in &flags.columns {
+            let values = if key == "x" {
+                let cols = name
+                    .split(',')
+                    .map(|n| table.column(n.trim()))
+                    .collect::<Result<Vec<_>>>()?;
+                (0..table.n_rows)
+                    .map(|i| {
+                        JsonValue::Array(cols.iter().map(|c| JsonValue::Number(c[i])).collect())
+                    })
+                    .collect()
+            } else {
+                table
+                    .column(name)?
+                    .iter()
+                    .copied()
+                    .map(JsonValue::Number)
+                    .collect()
+            };
+            obj.insert(key.clone(), JsonValue::Array(values));
+        }
+        JsonValue::Object(obj)
+    } else {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| CausalForestError::IoError(format!("cannot read {path}: {e}")))?;
+        JsonValue::parse(&raw)?
+    };
+    if let JsonValue::Object(fields) = &mut doc {
+        let n = fields
+            .get("x")
+            .and_then(JsonValue::as_array)
+            .map_or(0, |x| x.len());
+        let keys = [
+            "x",
+            "y",
+            "w",
+            "z",
+            "clusters",
+            "gamma",
+            "dr_scores",
+            "time",
+            "status",
+            "event",
+        ];
+        let mut keep = vec![true; n];
+        for key in keys {
+            if let Some(JsonValue::Array(rows)) = fields.get(key) {
+                if rows.len() != n {
+                    return Err(CausalForestError::DimensionMismatch(format!(
+                        "{key} length differs from x"
+                    )));
+                }
+                for (valid, v) in keep.iter_mut().zip(rows) {
+                    let missing = |v: &JsonValue| {
+                        matches!(v, JsonValue::Null) || v.as_f64().is_some_and(f64::is_nan)
+                    };
+                    *valid &= !missing(v) && !v.as_array().is_some_and(|r| r.iter().any(missing));
+                }
+            }
+        }
+        let dropped = keep.iter().filter(|v| !**v).count();
+        if dropped > 0 {
+            eprintln!("omitted {dropped} of {n} incomplete training rows");
+            for key in keys {
+                if let Some(JsonValue::Array(rows)) = fields.get_mut(key) {
+                    let mut mask = keep.iter();
+                    rows.retain(|_| mask.next() == Some(&true));
+                }
+            }
+        }
+    }
+    Ok(doc)
 }
 
 fn build_forest_cfg(flags: &Flags, doc: &JsonValue) -> ForestConfig {
@@ -658,6 +747,60 @@ fn cmd_classification(flags: &Flags) -> Result<()> {
     Ok(())
 }
 
+fn cmd_blp(flags: &Flags) -> Result<()> {
+    use causalforest_core::{weighted_ols, Covariance::*, Mat};
+    let doc = load_json(flags)?;
+    let mut x = req_field(&doc, "x")?.as_f64_matrix()?;
+    for row in &mut x {
+        row.insert(0, 1.);
+    }
+    let y = req_field(&doc, "y")?.as_f64_vec()?;
+    let ids = opt_clusters(&doc)?;
+    let cluster = || {
+        ids.as_deref()
+            .ok_or_else(|| CausalForestError::InvalidInput("cluster IDs required".into()))
+    };
+    let cov =
+        match flags
+            .covariance
+            .as_deref()
+            .unwrap_or(if ids.is_some() { "crv1" } else { "hc1" })
+        {
+            "hc0" => Hc0,
+            "hc1" => Hc1,
+            "hc2" => Hc2,
+            "hc3" => Hc3,
+            "crv1" => Crv1(cluster()?),
+            "crv2" => Crv2(cluster()?),
+            "crv3" => Crv3(cluster()?),
+            s if s.starts_with("hac:") => Hac(parse_usize(&s[4..], "hac")?),
+            s if s.starts_with("wild:") => {
+                WildBootstrap(parse_usize(&s[5..], "wild")?, flags.seed.unwrap_or(42))
+            }
+            _ => return Err(CausalForestError::InvalidInput("unknown covariance".into())),
+        };
+    let fit = weighted_ols(&Mat::from_rows(&x)?, &y, None, cov)?;
+    let mut out = BTreeMap::new();
+    out.insert("rank".into(), JsonValue::Number(fit.rank as f64));
+    out.insert("n".into(), JsonValue::Number(y.len() as f64));
+    for (name, vs) in [
+        ("coef", fit.coef),
+        ("se", fit.std_errors),
+        ("vcov", fit.vcov.data),
+        (
+            "aliased",
+            fit.aliased.into_iter().map(|v| v as f64).collect(),
+        ),
+    ] {
+        out.insert(
+            name.into(),
+            JsonValue::Array(vs.into_iter().map(JsonValue::Number).collect()),
+        );
+    }
+    println!("{}", JsonValue::Object(out).to_json_string(false));
+    Ok(())
+}
+
 fn cmd_cate(flags: &Flags) -> Result<()> {
     let doc = load_json(flags)?;
     let x = req_field(&doc, "x")?.as_f64_matrix()?;
@@ -666,12 +809,19 @@ fn cmd_cate(flags: &Flags) -> Result<()> {
     let clusters = opt_clusters(&doc)?;
     let forest = build_forest_cfg(flags, &doc);
     let method = match flags.method.as_deref().unwrap_or("dr") {
-        "po" | "t" => CateMethod::Po,
+        "po" => CateMethod::Po,
+        "t" => CateMethod::TLearner,
         "aipw" => CateMethod::Aipw,
         "r" | "rlearner" => CateMethod::RLearner,
-        _ => CateMethod::DrLearner,
+        "dr" => CateMethod::DrLearner,
+        _ => {
+            return Err(CausalForestError::InvalidInput(
+                "unknown CATE method".into(),
+            ))
+        }
     };
     let n_folds = flags.folds.unwrap_or(5);
+    let start = Instant::now();
     let res = fit_cate(
         &x,
         &y,
@@ -685,13 +835,40 @@ fn cmd_cate(flags: &Flags) -> Result<()> {
         clusters.as_deref(),
     )?;
 
+    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+    if flags.summary {
+        let mut out = BTreeMap::new();
+        for (k, v) in [
+            ("fit_ms", elapsed),
+            ("n", x.len() as f64),
+            ("ate", res.ate.estimate),
+            ("ate_se", res.ate.std_error),
+            (
+                "clipped",
+                res.e_hat
+                    .iter()
+                    .filter(|&&v| v == 0.02 || v == 0.98)
+                    .count() as f64,
+            ),
+        ] {
+            out.insert(k.to_string(), JsonValue::Number(v));
+        }
+        println!("{}", JsonValue::Object(out).to_json_string(false));
+        return Ok(());
+    }
     let g_k = flags.gates_k.unwrap_or(4);
     let blp = best_linear_projection(&res.ate.dr_scores, &x, None, clusters.as_deref())?;
     let y_cent: Vec<f64> = y.iter().zip(res.m_hat.iter()).map(|(a, b)| a - b).collect();
     let w_cent: Vec<f64> = w.iter().zip(res.e_hat.iter()).map(|(a, b)| a - b).collect();
     let cal = test_calibration(&y_cent, &w_cent, &res.cate_hat, clusters.as_deref())?;
     let gates_res = gates(&res.ate.dr_scores, &res.cate_hat, g_k, clusters.as_deref())?;
-    let clan_res = clan(&x, &res.cate_hat, g_k, None)?;
+    let clan_res = causalforest_core::cate::clan_with_clusters(
+        &x,
+        &res.cate_hat,
+        g_k,
+        None,
+        clusters.as_deref(),
+    )?;
     let r_target = match flags.rate_target.as_deref().unwrap_or("autoc") {
         "qini" => RateTarget::Qini,
         _ => RateTarget::Autoc,
@@ -754,6 +931,35 @@ fn cmd_cate(flags: &Flags) -> Result<()> {
     out.insert(
         "rate_p_value".to_string(),
         JsonValue::Number(rate_res.p_value),
+    );
+    out.insert(
+        "dr_scores".into(),
+        JsonValue::Array(
+            res.ate
+                .dr_scores
+                .into_iter()
+                .map(JsonValue::Number)
+                .collect(),
+        ),
+    );
+    out.insert(
+        "clan_p".into(),
+        JsonValue::Array(
+            clan_res
+                .iter()
+                .map(|v| JsonValue::Number(v.p_value))
+                .collect(),
+        ),
+    );
+    out.insert(
+        "gates_estimates".into(),
+        JsonValue::Array(
+            gates_res
+                .groups
+                .iter()
+                .map(|v| JsonValue::Number(v.estimate))
+                .collect(),
+        ),
     );
     out.insert(
         "cate_hat".to_string(),

@@ -340,123 +340,360 @@ pub fn lu_solve_vec(a: &Mat, b: &[f64]) -> Result<Vec<f64>> {
     Ok(x)
 }
 
-/// Fitted weighted OLS regression with HC1 or cluster-robust sandwich covariance.
-#[derive(Debug, Clone)]
-pub struct OlsFit {
-    /// Coefficient vector (`p`).
-    pub coef: Vec<f64>,
-    /// Covariance matrix (`p x p`).
-    pub vcov: Mat,
-    /// Standard errors (`p`).
-    pub std_errors: Vec<f64>,
+/// Covariance estimator for least squares on the square-root weighted design.
+#[derive(Clone, Copy, Debug)]
+pub enum Covariance<'a> {
+    /// Unadjusted sandwich.
+    Hc0,
+    /// Degrees of freedom correction.
+    Hc1,
+    /// Divide squared residual by one minus leverage.
+    Hc2,
+    /// Delete-one leverage adjustment.
+    Hc3,
+    /// Cluster scores with G/(G-1) and (N-1)/(N-rank).
+    Crv1(&'a [i64]),
+    /// Cluster leverage inverse square root, identity working model.
+    Crv2(&'a [i64]),
+    /// Cluster delete-one, centered on full fit and scaled by (G-1)/G.
+    Crv3(&'a [i64]),
+    /// Bartlett kernel with maximum lag, in input order.
+    Hac(usize),
+    /// Rademacher wild bootstrap covariance (draws, seed).
+    WildBootstrap(usize, u64),
 }
 
-/// Fits weighted OLS `y ~ X` with HC1 or cluster-robust CR1 sandwich covariance.
+/// Weighted regression and diagnostics in original column order.
+#[derive(Debug, Clone)]
+pub struct OlsFit {
+    /// Basic solution with aliased coefficients fixed to zero.
+    pub coef: Vec<f64>,
+    /// Covariance on the retained basis (zero-padded).
+    pub vcov: Mat,
+    /// NaN for aliased terms.
+    pub std_errors: Vec<f64>,
+    /// Numerical rank.
+    pub rank: usize,
+    /// Omitted column indices.
+    pub aliased: Vec<usize>,
+    /// Diagonal of the weighted hat matrix.
+    pub leverage: Vec<f64>,
+}
+
+/// HC1 by default, CRV1 if clusters are supplied.
 pub fn weighted_ols_sandwich(
     x: &Mat,
     y: &[f64],
     weights: Option<&[f64]>,
     clusters: Option<&[i64]>,
 ) -> Result<OlsFit> {
-    let n = x.rows;
-    let p = x.cols;
-    if y.len() != n || n <= p {
-        return Err(CausalForestError::InvalidInput(format!(
-            "insufficient observations (n={n}, p={p}) for OLS"
-        )));
-    }
-    let w: Vec<f64> = match weights {
-        Some(ws) => {
-            if ws.len() != n {
-                return Err(CausalForestError::DimensionMismatch(
-                    "weights len != n".to_string(),
-                ));
+    weighted_ols(
+        x,
+        y,
+        weights,
+        clusters.map_or(Covariance::Hc1, Covariance::Crv1),
+    )
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+// Reorthogonalized column-pivoted QR after equilibration. Return Q and
+// the unpermuted, unscaled triangular inverse mapping Q' y back to beta.
+#[allow(clippy::needless_range_loop)]
+fn pivoted_qr(x: &Mat, w: &[f64]) -> Result<(Vec<Vec<f64>>, Mat, Vec<usize>)> {
+    let (n, p) = (x.rows, x.cols);
+    let mut q: Vec<Vec<f64>> = (0..p)
+        .map(|j| (0..n).map(|i| w[i] * x.get(i, j)).collect())
+        .collect();
+    let mut scales = Vec::new();
+    for col in &mut q {
+        let norm = col.iter().fold(0.0_f64, |a, b| a.hypot(*b));
+        scales.push(norm);
+        if norm > 0.0 {
+            for v in col {
+                *v /= norm;
             }
-            ws.to_vec()
         }
-        None => vec![1.0; n],
-    };
-    let mut xtx = x.xtwx(&w)?;
-    // Tiny ridge fallback only if strictly singular? No, fail cleanly on rank-deficient design.
-    let bread = spd_inv(&xtx).or_else(|_| {
-        for j in 0..p {
-            xtx.add_assign(j, j, 1e-10);
+    }
+    let mut order: Vec<_> = (0..p).collect();
+    let mut r = Mat::zeros(p, p);
+    let mut rank = 0;
+    for j in 0..p {
+        let mut pivot = j;
+        let mut norm = 0.0;
+        for k in j..p {
+            let len = dot(&q[k], &q[k]).sqrt();
+            if len > norm + f64::EPSILON * n as f64 {
+                pivot = k;
+                norm = len;
+            }
         }
-        spd_inv(&xtx)
-    })?;
-    let xty = x.xtwy(&w, y)?;
-    let coef = bread.mul_vec(&xty)?;
-    let fitted = x.mul_vec(&coef)?;
-    let mut resid = vec![0.0; n];
+        if norm == 0.0 {
+            break;
+        }
+        order.swap(j, pivot);
+        q.swap(j, pivot);
+        for i in 0..j {
+            r.data.swap(i * p + j, i * p + pivot);
+        }
+        r.set(j, j, norm);
+        for v in &mut q[j] {
+            *v /= norm;
+        }
+        let (done, rest) = q.split_at_mut(j + 1);
+        for (k, col) in rest.iter_mut().enumerate() {
+            for _ in 0..2 {
+                let alpha = dot(&done[j], col);
+                r.add_assign(j, j + 1 + k, alpha);
+                for (v, u) in col.iter_mut().zip(&done[j]) {
+                    *v -= alpha * u;
+                }
+            }
+        }
+        rank += 1;
+    }
+    if rank == 0 || n <= rank {
+        return Err(CausalForestError::SingularMatrix(
+            "no estimable terms or residual df".into(),
+        ));
+    }
+    q.truncate(rank);
+    let mut map = Mat::zeros(p, rank);
+    for k in 0..rank {
+        let mut z = vec![0.; rank];
+        for j in (0..=k).rev() {
+            z[j] = (f64::from(j == k) - dot(&r.row(j)[j + 1..rank], &z[j + 1..])) / r.get(j, j);
+            map.set(order[j], k, z[j] / scales[order[j]]);
+        }
+    }
+    Ok((q, map, order[rank..].to_vec()))
+}
+
+// Apply (I - Q_g'Q_g)^(-1/2) by symmetric Jacobi rotations in rank space.
+fn inverse_root(mut a: Mat, x: &[f64]) -> Result<Vec<f64>> {
+    let p = a.cols;
+    let mut v = Mat::identity(p);
+    for _ in 0..64 {
+        let mut converged = true;
+        for i in 0..p {
+            for j in i + 1..p {
+                if a.get(i, j).abs() < 1e-15 {
+                    continue;
+                }
+                converged = false;
+                let (s, c) = (0.5 * (2. * a.get(i, j)).atan2(a.get(i, i) - a.get(j, j))).sin_cos();
+                for m in [&mut a, &mut v] {
+                    for k in 0..p {
+                        let (b, d) = (m.get(k, i), m.get(k, j));
+                        m.set(k, i, c * b + s * d);
+                        m.set(k, j, c * d - s * b);
+                    }
+                }
+                for k in 0..p {
+                    let (b, d) = (a.get(i, k), a.get(j, k));
+                    a.set(i, k, c * b + s * d);
+                    a.set(j, k, c * d - s * b);
+                }
+            }
+        }
+        if converged {
+            let mut result = vec![0.; p];
+            for j in 0..p {
+                if a.get(j, j) <= 1e-12 {
+                    return Err(CausalForestError::SingularMatrix(
+                        "unit cluster leverage".into(),
+                    ));
+                }
+                let t = (0..p).map(|i| x[i] * v.get(i, j)).sum::<f64>() / a.get(j, j).sqrt();
+                for (i, r) in result.iter_mut().enumerate() {
+                    *r += t * v.get(i, j);
+                }
+            }
+            return Ok(result);
+        }
+    }
+    Err(CausalForestError::SingularMatrix(
+        "cluster eigensolver did not converge".into(),
+    ))
+}
+
+fn outer(m: &mut Mat, x: &[f64], y: &[f64], scale: f64) {
+    for (i, a) in x.iter().enumerate() {
+        for (j, b) in y.iter().enumerate() {
+            m.add_assign(i, j, scale * a * b);
+        }
+    }
+}
+
+/// Weighted least squares with positive weights and a selectable covariance estimator.
+#[allow(clippy::needless_range_loop)]
+pub fn weighted_ols(
+    x: &Mat,
+    y: &[f64],
+    weights: Option<&[f64]>,
+    cov: Covariance<'_>,
+) -> Result<OlsFit> {
+    use Covariance::*;
+    let (n, p) = (x.rows, x.cols);
+    let invalid = |msg: &str| CausalForestError::InvalidInput(msg.into());
+    if y.len() != n
+        || n == 0
+        || p == 0
+        || x.data.len() != n.saturating_mul(p)
+        || y.iter().chain(&x.data).any(|v| !v.is_finite())
+        || weights.is_some_and(|w| w.len() != n || w.iter().any(|v| !v.is_finite() || *v <= 0.))
+    {
+        return Err(invalid("invalid OLS dimensions, data or weights"));
+    }
+    let w = weights.map_or_else(|| vec![1.; n], |ws| ws.iter().map(|v| v.sqrt()).collect());
+    let (q, map, aliased) = pivoted_qr(x, &w)?;
+    let rank = q.len();
+    let mut e: Vec<_> = y.iter().zip(&w).map(|(a, b)| a * b).collect();
+    let gamma: Vec<_> = q.iter().map(|c| dot(c, &e)).collect();
+    let coef = map.mul_vec(&gamma)?;
+    let mut leverage = vec![0.; n];
+    let mut scores = Mat::zeros(n, rank);
     for i in 0..n {
-        resid[i] = y[i] - fitted[i];
-    }
-
-    let mut meat = Mat::zeros(p, p);
-    if let Some(cl) = clusters {
-        if cl.len() != n {
-            return Err(CausalForestError::DimensionMismatch(
-                "clusters len != n".to_string(),
-            ));
+        for j in 0..rank {
+            e[i] -= q[j][i] * gamma[j];
+            leverage[i] += q[j][i].powi(2);
         }
-        let mut by_cluster: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
-        for i in 0..n {
-            let entry = by_cluster.entry(cl[i]).or_insert_with(|| vec![0.0; p]);
-            let we = w[i] * resid[i];
-            let row = x.row(i);
-            for (s, &xij) in entry.iter_mut().zip(row.iter()) {
-                *s += we * xij;
+        let h = 1. - leverage[i];
+        if matches!(cov, Hc2 | Hc3) && h <= 1e-12 {
+            return Err(invalid("unit leverage in HC2/HC3"));
+        }
+        let u = match cov {
+            Hc2 => e[i] / h.sqrt(),
+            Hc3 => e[i] / h,
+            _ => e[i],
+        };
+        for j in 0..rank {
+            scores.set(i, j, u * q[j][i]);
+        }
+    }
+    let mut meat = Mat::zeros(rank, rank);
+    match cov {
+        Crv1(ids) | Crv2(ids) | Crv3(ids) => {
+            if ids.len() != n {
+                return Err(invalid("wrong cluster count"));
+            }
+            let mut groups = BTreeMap::<i64, Vec<usize>>::new();
+            for (i, id) in ids.iter().enumerate() {
+                groups.entry(*id).or_default().push(i);
+            }
+            let g = groups.len() as f64;
+            if g < 2. {
+                return Err(invalid("at least two clusters required"));
+            }
+            for rows in groups.values() {
+                let mut a = Mat::identity(rank);
+                let mut u = vec![0.; rank];
+                for &i in rows {
+                    for j in 0..rank {
+                        u[j] += scores.get(i, j);
+                        if !matches!(cov, Crv1(_)) {
+                            for k in 0..rank {
+                                a.add_assign(j, k, -q[j][i] * q[k][i]);
+                            }
+                        }
+                    }
+                }
+                let scale = match cov {
+                    Crv2(_) => {
+                        u = inverse_root(a, &u)?;
+                        1.
+                    }
+                    Crv3(_) => {
+                        u = spd_solve_vec(&a, &u)?;
+                        (g - 1.) / g
+                    }
+                    _ => g / (g - 1.) * (n - 1) as f64 / (n - rank) as f64,
+                };
+                outer(&mut meat, &u, &u, scale);
             }
         }
-        let g = by_cluster.len();
-        if g < 2 {
-            return Err(CausalForestError::InvalidInput(
-                "cluster-robust SE requires at least 2 clusters".to_string(),
-            ));
+        WildBootstrap(draws, seed) => {
+            if draws < 2 {
+                return Err(invalid("bootstrap needs at least two draws"));
+            }
+            let mut rng = crate::math::Rng::new(seed);
+            let mut avg = vec![0.; rank];
+            let mut z = vec![0.; rank];
+            for b in 1..=draws {
+                z.fill(0.);
+                for i in 0..n {
+                    let sign = if rng.gen_range(2) == 0 { -1. } else { 1. };
+                    for j in 0..rank {
+                        z[j] += sign * scores.get(i, j);
+                    }
+                }
+                for j in 0..rank {
+                    z[j] -= avg[j];
+                    avg[j] += z[j] / b as f64;
+                }
+                outer(
+                    &mut meat,
+                    &z,
+                    &z,
+                    (b - 1) as f64 / b as f64 / (draws - 1) as f64,
+                );
+            }
         }
-        for score in by_cluster.values() {
-            for j in 0..p {
-                for k in j..p {
-                    meat.add_assign(j, k, score[j] * score[k]);
+        _ => {
+            let scale = if matches!(cov, Hc1) {
+                n as f64 / (n - rank) as f64
+            } else {
+                1.
+            };
+            for i in 0..n {
+                outer(&mut meat, scores.row(i), scores.row(i), scale);
+            }
+            if let Hac(lags) = cov {
+                if lags >= n {
+                    return Err(invalid("HAC lag must be less than sample size"));
+                }
+                for l in 1..=lags {
+                    let weight = 1. - l as f64 / (lags + 1) as f64;
+                    for i in l..n {
+                        outer(&mut meat, scores.row(i), scores.row(i - l), weight);
+                        outer(&mut meat, scores.row(i - l), scores.row(i), weight);
+                    }
                 }
             }
         }
-        let scale = (g as f64 / (g - 1) as f64) * ((n - 1) as f64 / (n - p) as f64);
-        for j in 0..p {
-            for k in j..p {
-                let v = meat.get(j, k) * scale;
-                meat.set(j, k, v);
-                meat.set(k, j, v);
-            }
-        }
-    } else {
-        let scale = n as f64 / (n - p) as f64;
-        for i in 0..n {
-            let we2 = w[i] * w[i] * resid[i] * resid[i] * scale;
-            let row = x.row(i);
-            for j in 0..p {
-                let rj = we2 * row[j];
-                for (k, &xk) in row.iter().enumerate().skip(j) {
-                    meat.add_assign(j, k, rj * xk);
-                }
-            }
-        }
-        for j in 0..p {
-            for k in (j + 1)..p {
-                meat.set(k, j, meat.get(j, k));
-            }
+    }
+    let tmp = map.mul_mat(&meat)?;
+    let mut vcov = Mat::zeros(p, p);
+    for i in 0..p {
+        for j in 0..=i {
+            let v = dot(tmp.row(i), map.row(j));
+            vcov.set(i, j, v);
+            vcov.set(j, i, v);
         }
     }
-
-    let vcov = bread.mul_mat(&meat)?.mul_mat(&bread)?;
-    let std_errors: Vec<f64> = (0..p).map(|j| vcov.get(j, j).max(0.0).sqrt()).collect();
+    if coef.iter().chain(&vcov.data).any(|v| !v.is_finite()) {
+        return Err(invalid("OLS overflow"));
+    }
+    let std_errors = (0..p)
+        .map(|j| {
+            if aliased.contains(&j) {
+                f64::NAN
+            } else {
+                vcov.get(j, j).max(0.).sqrt()
+            }
+        })
+        .collect();
     Ok(OlsFit {
         coef,
         vcov,
         std_errors,
+        rank,
+        aliased,
+        leverage,
     })
 }
-
 /// Solves ridge regression `(X^T diag(w) X + diag(penalties))^-1 X^T diag(w) y`.
 pub fn weighted_ridge(
     x: &Mat,

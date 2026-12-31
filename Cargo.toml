@@ -7,7 +7,6 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Md Deluair Hossen"]
-description = "Pure std Rust Generalized Random Forests (Causal, Instrumental, Quantile, Survival, Causal Survival, Local Linear), ranger forests, Stata 19 cate cross-fitted learners, BLB/IJ variance, GATES/BLP/CLAN/RATE, exact depth-k policy trees, and zero-copy Arrow/Parquet ingestion"
 readme = "README.md"
 keywords = ["causal-forest", "econometrics", "heterogeneous-treatment-effects", "random-forest", "policy-tree"]
 categories = ["science", "mathematics", "algorithms"]

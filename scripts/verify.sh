@@ -18,6 +18,7 @@ python3 - <<'PY'
 from pathlib import Path
 import re
 import sys
+import subprocess
 
 root = Path(".")
 # Dynamically decoded forbidden patterns so this script carries zero raw leakage strings.
@@ -33,11 +34,15 @@ forbidden_hex = [
     "40676d61696c2e636f6d",    # personal email domain
 ]
 forbidden = [bytes.fromhex(h).decode("ascii") for h in forbidden_hex]
-skip_dirs = {".git", "target", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache"}
+junk = {".status", ".prompt.txt", ".runner.sh", ".run.log", ".events.jsonl", ".last.md"}
 leaks = []
-for p in root.rglob("*"):
-    if not p.is_file() or any(part in skip_dirs for part in p.parts):
-        continue
+paths = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard","-z"]).decode().split("\0")
+for name in filter(None, paths):
+    p=Path(name)
+    if p.name in junk or p.suffix in {".DONE",".log",".pyc",".dta"} or {"target","__pycache__"} & set(p.parts):
+        sys.exit(f"runner junk: {p}")
+    if p.stat().st_size > 3_000_000:
+        sys.exit(f"file too large: {p}")
     try:
         txt = p.read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -80,43 +85,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "[5/6] Running release test suite (cargo test --workspace --release)..."
 cargo test --workspace --release
 
-echo "[6/6] Running ruff check and idempotent live parity/scale benchmarks..."
+echo "[6/6] Recompute numerical checks and replay all benchmark engines..."
 uvx ruff check benchmarks/
-TMP_BENCH_JSON="$(mktemp)"
-trap 'rm -f "$TMP_BENCH_JSON"' EXIT
-uv run --with numpy,scipy,scikit-learn python3 benchmarks/run_benchmarks.py --check --out "$TMP_BENCH_JSON"
-python3 - "$TMP_BENCH_JSON" <<'PY'
-import json
-import math
-from pathlib import Path
-import sys
-
-live_path = Path(sys.argv[1])
-for label, path in [("live", live_path), ("committed", Path("benchmarks/results.json"))]:
-    if not path.exists():
-        print(f"ERROR: Missing {label} benchmark receipt at {path}", file=sys.stderr)
-        sys.exit(1)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    rust_ms = data["engines"]["rust_m5"]["median_ms"]
-    py_ms = data["engines"]["python_m5"]["median_ms"]
-    max_abs = data["parity"]["max_abs_diff"]
-    if not (math.isfinite(rust_ms) and rust_ms > 0 and math.isfinite(py_ms) and py_ms > 0):
-        print(f"ERROR: Invalid {label} benchmark timings in {path}", file=sys.stderr)
-        sys.exit(1)
-    if not (math.isfinite(max_abs) and max_abs <= 1e-10):
-        print(f"ERROR: {label} parity max_abs_diff={max_abs} exceeds 1e-10", file=sys.stderr)
-        sys.exit(1)
-    sv = data["statistical_validation"]
-    if sv["cate_oob_corr"] < 0.70 or sv["iv_clate_corr"] < 0.65 or sv["survival_oob_c_index"] < 0.70:
-        print(f"ERROR: {label} statistical validation failed: {sv}", file=sys.stderr)
-        sys.exit(1)
-    if label == "live":
-        print(
-            f"Benchmark receipt verified: rust_ms={rust_ms:.3f}, py_ms={py_ms:.3f}, "
-            f"speedup={data['speedups']['rust_vs_python']}x, max_abs_diff={max_abs:.3e}, "
-            f"cate_corr={sv['cate_oob_corr']}, iv_corr={sv['iv_clate_corr']}, "
-            f"surv_c={sv['survival_oob_c_index']}"
-        )
-PY
-
+"${BENCH_PYTHON:-/tmp/sota-venv/bin/python}" benchmarks/run_benchmarks.py --check
 echo "All local verification checks passed cleanly."

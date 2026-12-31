@@ -95,108 +95,21 @@ pub fn normal_pdf(x: f64) -> f64 {
     INV_SQRT_2PI * (-0.5 * x * x).exp()
 }
 
-/// Complementary error function `erfc(x)` accurate to ~1e-15 across all real inputs.
+/// Complementary error function via the upper incomplete gamma ratio.
 pub fn erfc_approx(x: f64) -> f64 {
     if x.is_nan() {
         return f64::NAN;
     }
-    if x < 0.0 {
-        return 2.0 - erfc_approx(-x);
+    let tail = if x.abs() > 28. {
+        0.
+    } else {
+        regularized_gamma_q(0.5, x * x)
+    };
+    if x < 0. {
+        2. - tail
+    } else {
+        tail
     }
-    // Rational approximation (Cody / Abramowitz-Stegun high-precision Chebyshev)
-    if x > 27.0 {
-        return 0.0;
-    }
-    let z = x;
-    let t = 1.0 / (1.0 + 0.327_591_1 * z);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let approx = poly * (-z * z).exp();
-    // Refine via one Newton step on erf if near tails? Wait: for |z| < 4, A&S 7.1.26 has max error 1.5e-7;
-    // let's use higher-order Cody rational approximation for 1e-15 precision!
-    let _ = approx;
-    erfc_cody(x)
-}
-
-fn erfc_cody(x: f64) -> f64 {
-    const THRESH: f64 = 0.46875;
-    if x <= THRESH {
-        let y = x * x;
-        let p = [
-            3.161_123_743_870_565_5e0,
-            1.138_641_541_510_501_6e2,
-            3.774_852_376_853_02e2,
-            3.209_377_589_138_469_5e3,
-            1.857_777_061_846_031_6e-1,
-        ];
-        let q = [
-            2.360_129_095_234_412_1e1,
-            2.440_246_379_344_441_7e2,
-            1.282_616_526_077_372_3e3,
-            2.844_236_833_439_171e3,
-        ];
-        let num = (((p[4] * y + p[0]) * y + p[1]) * y + p[2]) * y + p[3];
-        let den = (((y + q[0]) * y + q[1]) * y + q[2]) * y + q[3];
-        return 1.0 - x * (num / den);
-    }
-    if x <= 4.0 {
-        let p = [
-            5.641_884_969_886_701e-1,
-            8.883_149_794_388_376e0,
-            6.611_919_063_714_163e1,
-            2.986_351_381_974_001e2,
-            8.819_522_212_417_69e2,
-            1.712_047_612_634_071e3,
-            2.051_078_377_826_071e3,
-            1.230_339_354_797_997e3,
-            2.153_115_354_744_038_5e-8,
-        ];
-        let q = [
-            1.574_492_611_070_983_5e1,
-            1.176_939_508_913_125e2,
-            5.371_811_018_620_099e2,
-            1.621_389_574_566_690_2e3,
-            3.290_799_235_733_459_6e3,
-            4.362_619_090_143_247e3,
-            3.439_367_674_143_721_6e3,
-            1.230_338_511_479_117_3e3,
-        ];
-        let mut xnum = p[8] * x;
-        let mut xden = x;
-        for i in 0..7 {
-            xnum = (xnum + p[i]) * x;
-            xden = (xden + q[i]) * x;
-        }
-        let res = (xnum + p[7]) / (xden + q[7]);
-        return res * (-x * x).exp();
-    }
-    let y = 1.0 / (x * x);
-    let p = [
-        3.053_266_349_612_323_4e-1,
-        3.603_448_999_498_044_4e-1,
-        1.257_817_261_112_292_5e-1,
-        1.608_378_514_874_228e-2,
-        6.587_491_615_298_378e-4,
-        1.631_538_713_730_209_8e-2,
-    ];
-    let q = [
-        2.568_520_192_289_822e0,
-        1.872_952_849_923_460_4e0,
-        5.279_051_029_514_284e-1,
-        6.051_834_131_244_132e-2,
-        2.335_204_976_268_691_9e-3,
-    ];
-    let mut xnum = p[5] * y;
-    let mut xden = y;
-    for i in 0..4 {
-        xnum = (xnum + p[i]) * y;
-        xden = (xden + q[i]) * y;
-    }
-    let res = y * (xnum + p[4]) / (xden + q[4]);
-    let res = (0.564_189_583_547_756_3 - res) / x;
-    res * (-x * x).exp()
 }
 
 /// Standard normal cumulative distribution function `Phi(x)`.

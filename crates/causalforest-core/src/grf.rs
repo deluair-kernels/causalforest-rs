@@ -111,27 +111,10 @@ impl<'a> SplitCriterion for CausalSplit<'a> {
         let mut found = false;
 
         let use_bins = n > BIN_SPLIT_THRESHOLD && cfg.max_bins >= 2;
-        let max_b = cfg.max_bins.max(2);
-        let mut cnt = if use_bins {
-            vec![0usize; max_b]
-        } else {
-            Vec::new()
-        };
-        let mut bin_rho = if use_bins {
-            vec![0.0; max_b]
-        } else {
-            Vec::new()
-        };
-        let mut bin_w = if use_bins {
-            vec![0.0; max_b]
-        } else {
-            Vec::new()
-        };
-        let mut bin_w2 = if use_bins {
-            vec![0.0; max_b]
-        } else {
-            Vec::new()
-        };
+        let mut cnt = [0usize; 256];
+        let mut bin_rho = [0.; 256];
+        let mut bin_w = [0.; 256];
+        let mut bin_w2 = [0.; 256];
         let mut flat_buf: Vec<(f64, f64, f64)> = if use_bins {
             Vec::new()
         } else {
@@ -394,9 +377,9 @@ impl CausalForest {
 
         let y_hat = match opts.y_hat {
             Some(yh) => {
-                if yh.len() != features.n_obs {
+                if yh.len() != features.n_obs || yh.iter().any(|v| !v.is_finite()) {
                     return Err(CausalForestError::DimensionMismatch(
-                        "y_hat length != n_obs".to_string(),
+                        "y_hat nonfinite or length != n_obs".to_string(),
                     ));
                 }
                 yh
@@ -415,9 +398,9 @@ impl CausalForest {
 
         let w_hat = match opts.w_hat {
             Some(wh) => {
-                if wh.len() != features.n_obs {
+                if wh.len() != features.n_obs || wh.iter().any(|v| !v.is_finite()) {
                     return Err(CausalForestError::DimensionMismatch(
-                        "w_hat length != n_obs".to_string(),
+                        "w_hat nonfinite or length != n_obs".to_string(),
                     ));
                 }
                 wh
@@ -441,6 +424,9 @@ impl CausalForest {
             w_cent.push(w[i] - w_hat[i]);
         }
 
+        if w.iter().all(|v| *v == w[0]) {
+            return Err(CausalForestError::InvalidInput("constant treatment".into()));
+        }
         let w_var: f64 = w_cent.iter().map(|&v| v * v).sum();
         if w_var <= 1e-12 {
             return Err(CausalForestError::InvalidInput(
@@ -577,65 +563,44 @@ impl CausalForest {
         })
     }
 
-    /// Computes doubly-robust AIPW Average Treatment Effect (`ATE`, `ATT`, `ATC`, or `ATO`).
+    /// Binary AIPW targets or residual slope for overlap and continuous treatment.
+    /// For continuous treatment only TargetSample::All is supported.
     pub fn average_treatment_effect(&self, target: TargetSample) -> Result<AteEstimate> {
         let n = self.n_obs;
-        let mut dr_scores = vec![0.0; n];
-        let mut sum_w_target = 0.0;
-        let mut target_weights = vec![0.0; n];
-
-        for i in 0..n {
-            let tau_i = if self.oob_predictions[i].is_finite() {
-                self.oob_predictions[i]
-            } else {
-                0.0
-            };
-            let ei = self.w_hat[i].clamp(1e-4, 1.0 - 1e-4);
-            let wi = self.w_train[i];
-            let yi = self.y_train[i];
-            let mi = self.y_hat[i];
-
-            // Reconstructed mu0, mu1 from Robinson centering:
-            let mu0 = mi - ei * tau_i;
-            let mu1 = mu0 + tau_i;
-            let resid_rob = (yi - mi) - (wi - ei) * tau_i;
-
-            match target {
-                TargetSample::All => {
-                    // Standard AIPW score
-                    let gamma = tau_i + (wi - ei) / (ei * (1.0 - ei)) * resid_rob;
-                    let _ = (mu0, mu1);
-                    dr_scores[i] = gamma;
-                    target_weights[i] = 1.0;
-                    sum_w_target += 1.0;
-                }
-                TargetSample::Treated => {
-                    // ATT score: unnormalized psi_i = w_i * (y_i - mu0 - tau_i) - (1-w_i)*ei/(1-ei)*(y_i - mu0 - tau_i) + ei * tau_i
-                    let score =
-                        ei * tau_i + (wi - (1.0 - wi) * ei / (1.0 - ei)) * (yi - mu0 - tau_i);
-                    dr_scores[i] = score;
-                    target_weights[i] = ei;
-                    sum_w_target += ei;
-                }
-                TargetSample::Control => {
-                    let one_m_e = 1.0 - ei;
-                    let score =
-                        one_m_e * tau_i + (wi * one_m_e / ei - (1.0 - wi)) * (yi - mu1 + tau_i);
-                    dr_scores[i] = score;
-                    target_weights[i] = one_m_e;
-                    sum_w_target += one_m_e;
-                }
-                TargetSample::Overlap => {
-                    // ATO overlap weight h(x) = e(x) * (1 - e(x)) (no propensity inversion!)
-                    let h = ei * (1.0 - ei);
-                    let score = h * tau_i + (wi - ei) * resid_rob;
-                    dr_scores[i] = score;
-                    target_weights[i] = h;
-                    sum_w_target += h;
-                }
-            }
+        let binary = self.w_train.iter().all(|&w| w == 0.0 || w == 1.0);
+        if !binary && target != TargetSample::All {
+            return Err(CausalForestError::InvalidInput(
+                "ATT, ATC and ATO require binary treatment".into(),
+            ));
         }
-
+        let mut dr_scores = Vec::with_capacity(n);
+        let mut target_weights = Vec::with_capacity(n);
+        for i in 0..n {
+            let w = self.w_train[i];
+            let e = self.w_hat[i];
+            let y = self.y_train[i] - self.y_hat[i];
+            if !binary || target == TargetSample::Overlap {
+                // Partial linear slope, equivalent to the overlap target for binary W.
+                dr_scores.push((w - e) * y);
+                target_weights.push((w - e).powi(2));
+                continue;
+            }
+            let tau = self.oob_predictions[i];
+            if !tau.is_finite() {
+                return Err(CausalForestError::InvalidInput(
+                    "no OOB prediction for binary treatment score".into(),
+                ));
+            }
+            let e = e.clamp(1e-4, 1. - 1e-4);
+            let (score, weight) = match target {
+                TargetSample::Treated => ((w - e) / (1. - e) * (y + e * tau), w),
+                TargetSample::Control => ((w - e) / e * (y - (1. - e) * tau), 1. - w),
+                _ => (tau + (w - e) / (e * (1. - e)) * (y - (w - e) * tau), 1.),
+            };
+            dr_scores.push(score);
+            target_weights.push(weight);
+        }
+        let sum_w_target = target_weights.iter().sum::<f64>();
         if sum_w_target <= 1e-12 {
             return Err(CausalForestError::NumericalFailure(
                 "zero total target weight in ATE".to_string(),
@@ -651,7 +616,7 @@ impl CausalForest {
             if_vals.push(psi);
         }
         // Normalize dr_scores for All vs weighted targets
-        if target != TargetSample::All {
+        if !binary || target != TargetSample::All {
             for i in 0..n {
                 dr_scores[i] = est + if_vals[i];
             }
@@ -1495,6 +1460,15 @@ impl InstrumentalForest {
         nuis_cfg.ci_group_size = 1;
         nuis_cfg.honesty = true;
 
+        if !(0.0..=1.0).contains(&reduced_form_weight)
+            || z.iter().chain(w).chain(y).any(|v| !v.is_finite())
+            || z.iter().all(|v| *v == z[0])
+            || w.iter().all(|v| *v == w[0])
+        {
+            return Err(CausalForestError::InvalidInput(
+                "check IV inputs, variation and reduced-form weight".into(),
+            ));
+        }
         let mut c1 = nuis_cfg.clone();
         c1.seed = cfg.seed.wrapping_add(11);
         let rf_y = RegressionForest::fit(x, y, c1, clusters)?;
@@ -1548,35 +1522,19 @@ impl InstrumentalForest {
         };
         let trees = build_forest_trees(&features, &criterion, &plans, &cfg);
 
-        let oob_predictions: Vec<f64> = (0..features.n_obs)
-            .map(|i| {
-                eval_iv_row(
-                    &trees,
-                    features.row(i),
-                    &y_cent,
-                    &w_cent,
-                    &z_cent,
-                    features.n_obs,
-                    &cfg,
-                    cluster_idx.as_ref(),
-                    Some(i),
-                    false,
-                )
-                .0
-            })
-            .collect();
-
-        Ok(Self {
+        let mut model = Self {
             trees,
             y_cent,
             w_cent,
             z_cent,
-            oob_predictions,
+            oob_predictions: Vec::new(),
             n_obs: features.n_obs,
             n_features: features.n_features,
             config: cfg,
             clusters: cluster_idx,
-        })
+        };
+        model.oob_predictions = model.evaluate(x, true, false).predictions;
+        Ok(model)
     }
 
     /// Predicts CLATE `tau(x)` and optional BLB / IJ SEs on `x_test`.
@@ -1590,44 +1548,55 @@ impl InstrumentalForest {
                 "x_test must not be empty".to_string(),
             ));
         }
-        let mut predictions = Vec::with_capacity(x_test.len());
-        let mut variance = Vec::with_capacity(x_test.len());
-        let mut std_errors = Vec::with_capacity(x_test.len());
-        for (r, row) in x_test.iter().enumerate() {
-            if row.len() != self.n_features {
-                return Err(CausalForestError::DimensionMismatch(format!(
-                    "x_test row {r} len != {}",
-                    self.n_features
+        for (i, row) in x_test.iter().enumerate() {
+            if row.len() != self.n_features || row.iter().any(|v| !v.is_finite()) {
+                return Err(CausalForestError::InvalidInput(format!(
+                    "invalid IV prediction row {i}"
                 )));
             }
-            let (p, v) = eval_iv_row(
-                &self.trees,
-                row,
-                &self.y_cent,
-                &self.w_cent,
-                &self.z_cent,
-                self.n_obs,
-                &self.config,
-                self.clusters.as_ref(),
-                None,
-                estimate_variance,
-            );
-            predictions.push(p);
-            variance.push(v);
-            std_errors.push(if v.is_finite() {
-                v.max(0.0).sqrt()
-            } else {
-                f64::NAN
-            });
         }
-        Ok(ForestPrediction {
+        Ok(self.evaluate(x_test, false, estimate_variance))
+    }
+
+    fn evaluate(&self, rows: &[Vec<f64>], oob: bool, estimate_variance: bool) -> ForestPrediction {
+        let n = rows.len();
+        let mut predictions = vec![0.; n];
+        let mut variance = vec![f64::NAN; n];
+        let chunk = n.div_ceil(self.config.effective_threads()).max(32);
+        std::thread::scope(|scope| {
+            for (block, (p, v)) in predictions
+                .chunks_mut(chunk)
+                .zip(variance.chunks_mut(chunk))
+                .enumerate()
+            {
+                scope.spawn(move || {
+                    let mut leaves = Vec::new();
+                    let mut theta = Vec::new();
+                    let mut gids = Vec::new();
+                    for (offset, (est, var)) in p.iter_mut().zip(v).enumerate() {
+                        let i = block * chunk + offset;
+                        (*est, *var) = eval_iv_row(
+                            self,
+                            &rows[i],
+                            oob.then_some(i),
+                            estimate_variance,
+                            &mut leaves,
+                            &mut theta,
+                            &mut gids,
+                        );
+                    }
+                });
+            }
+        });
+        let std_errors = variance.iter().map(|v| v.sqrt()).collect();
+        ForestPrediction {
             predictions,
             variance,
             std_errors,
-        })
+        }
     }
 
-    /// Estimates the global doubly-robust Local Average Treatment Effect (`LATE`) + SE.
+    /// Global residual IV ratio with score SE. A LATE interpretation needs IV assumptions.
     pub fn average_late(&self) -> Result<AteEstimate> {
         let n = self.n_obs;
         let num: f64 = self
@@ -1668,19 +1637,19 @@ impl InstrumentalForest {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_iv_row(
-    trees: &[Tree],
+    model: &InstrumentalForest,
     row: &[f64],
-    _y_cent: &[f64],
-    _w_cent: &[f64],
-    _z_cent: &[f64],
-    n_obs: usize,
-    cfg: &ForestConfig,
-    clusters: Option<&ClusterIndex>,
     oob_obs: Option<usize>,
     estimate_variance: bool,
+    leaves: &mut Vec<[f64; 5]>,
+    theta_b: &mut Vec<f64>,
+    gids: &mut Vec<usize>,
 ) -> (f64, f64) {
+    leaves.clear();
+    theta_b.clear();
+    gids.clear();
+    let trees = &model.trees;
     let mut sum_mz = 0.0;
     let mut sum_mw = 0.0;
     let mut sum_my = 0.0;
@@ -1699,6 +1668,10 @@ fn eval_iv_row(
             continue;
         }
         let lm = leaf.leaf_means;
+        if estimate_variance {
+            leaves.push(lm);
+            gids.push(tree.group_id);
+        }
         sum_mz += lm[0];
         sum_mw += lm[1];
         sum_my += lm[2];
@@ -1715,33 +1688,24 @@ fn eval_iv_row(
     let my = sum_my * inv_u;
     let num = sum_mzy * inv_u - mz * my;
     let den = sum_mzw * inv_u - mz * mw;
-    let tau = if den.abs() > 1e-10 { num / den } else { 0.0 };
+    let tau = if den.abs() > 1e-10 {
+        num / den
+    } else {
+        f64::NAN
+    };
     if !estimate_variance || den.abs() <= 1e-10 {
         return (tau, f64::NAN);
     }
 
-    let mut theta_b = Vec::with_capacity(used);
-    let mut gids = Vec::with_capacity(used);
-    for tree in trees {
-        if let Some(obs) = oob_obs {
-            if !tree.is_oob(obs) {
-                continue;
-            }
-        }
-        let leaf = &tree.nodes[tree.find_leaf(row)];
-        if leaf.sample_len == 0 {
-            continue;
-        }
-        let [lz, lw, ly, lzy, lzw] = leaf.leaf_means;
+    for &[lz, lw, ly, lzy, lzw] in leaves.iter() {
         let grad = (lzy - mz * ly - my * lz + mz * my) - tau * (lzw - mz * lw - mw * lz + mz * mw);
         theta_b.push(tau + grad / den);
-        gids.push(tree.group_id);
     }
-    let (_, blb_v) = blb_group_variance(&theta_b, &gids, cfg.ci_group_size);
+    let (_, blb_v) = blb_group_variance(theta_b, gids, model.config.ci_group_size);
     let var = if blb_v.is_finite() {
         blb_v
     } else if oob_obs.is_none() {
-        infinitesimal_jackknife_variance(&theta_b, trees, n_obs, clusters)
+        infinitesimal_jackknife_variance(theta_b, trees, model.n_obs, model.clusters.as_ref())
     } else {
         f64::NAN
     };

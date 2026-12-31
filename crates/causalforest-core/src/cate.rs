@@ -11,11 +11,13 @@ use crate::math::{chi2_sf, mean, std_dev, two_sided_normal_p, Rng};
 use crate::ranger::RegressionForest;
 use crate::tree::{ClusterIndex, ForestConfig};
 
-/// Cross-fitted heterogeneous treatment-effect estimator (`Stata 19 cate` parity).
+/// Cross-fitted heterogeneous treatment-effect estimator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CateMethod {
-    /// Cross-fitted Potential Outcomes (`T-learner`: separate outcome forests on treated and control).
+    /// Partialling out using a local residual-on-residual moment.
     Po,
+    /// Separate outcome forests with a plug-in treatment contrast.
+    TLearner,
     /// Cross-fitted Augmented Inverse Probability Weighting (`AIPW` scores + CATE prediction).
     Aipw,
     /// Kennedy (2023) Doubly-Robust Learner (`DR-learner`: second-stage regression on AIPW scores).
@@ -116,9 +118,7 @@ pub fn fit_cate(
         )));
     }
     for (i, &wi) in w.iter().enumerate() {
-        if (!wi.is_finite() || ((wi - 0.0).abs() > 1e-9 && (wi - 1.0).abs() > 1e-9))
-            && cfg.method != CateMethod::RLearner
-        {
+        if (!wi.is_finite() || (wi != 0.0 && wi != 1.0)) && cfg.method != CateMethod::RLearner {
             return Err(CausalForestError::InvalidInput(format!(
                 "binary treatment (0/1) required for {:?}; got w[{i}] = {wi}",
                 cfg.method
@@ -131,6 +131,14 @@ pub fn fit_cate(
         None => None,
     };
 
+    if cluster_idx
+        .as_ref()
+        .is_some_and(|c| c.members.len() < cfg.n_folds)
+    {
+        return Err(CausalForestError::InvalidInput(
+            "fewer clusters than folds".into(),
+        ));
+    }
     // Deterministic K-fold assignment (cluster-stratified when clusters provided)
     let fold_of = assign_folds(n, cfg.n_folds, cfg.forest.seed, cluster_idx.as_ref());
 
@@ -143,13 +151,13 @@ pub fn fit_cate(
     let mut e_hat = vec![0.0; n];
     let mut m_hat = vec![0.0; n];
 
-    let eps = cfg.propensity_clip.clamp(1e-4, 0.25);
-    let is_binary_w = w
-        .iter()
-        .all(|&wi| wi.abs() < 1e-9 || (wi - 1.0).abs() < 1e-9);
+    cfg.forest.validate(n, p_cols)?;
+    let eps = cfg.propensity_clip;
+    let is_binary_w = w.iter().all(|&wi| wi == 0.0 || wi == 1.0);
 
+    let residual = matches!(cfg.method, CateMethod::Po | CateMethod::RLearner);
     for k in 0..cfg.n_folds {
-        let mut train_x = Vec::new();
+        let mut train_x = Vec::with_capacity(n);
         let mut train_y = Vec::new();
         let mut train_w = Vec::new();
         let mut train_x0 = Vec::new();
@@ -165,8 +173,13 @@ pub fn fit_cate(
                 test_x.push(x[i].clone());
             } else {
                 train_x.push(x[i].clone());
-                train_y.push(y[i]);
+                if residual {
+                    train_y.push(y[i]);
+                }
                 train_w.push(w[i]);
+                if residual {
+                    continue;
+                }
                 if w[i] < 0.5 {
                     train_x0.push(x[i].clone());
                     train_y0.push(y[i]);
@@ -180,41 +193,46 @@ pub fn fit_cate(
             continue;
         }
 
+        if train_x.len() < 2 || train_w.iter().all(|v| *v == train_w[0]) {
+            return Err(CausalForestError::InvalidInput(format!(
+                "training fold {k} lacks observations or treatment support"
+            )));
+        }
         let mut fc = nuis_cfg.clone();
         fc.seed = cfg.forest.seed.wrapping_add(1000 + k as u64);
-        let rf_w = RegressionForest::fit(&train_x, &train_w, fc.clone(), None)?;
-        let pw = rf_w.predict(&test_x, false)?.predictions;
-
-        let mut fm = nuis_cfg.clone();
-        fm.seed = cfg.forest.seed.wrapping_add(2000 + k as u64);
-        let rf_m = RegressionForest::fit(&train_x, &train_y, fm, None)?;
-        let pm = rf_m.predict(&test_x, false)?.predictions;
-
-        let p0 = if train_x0.len() >= 4 {
-            let mut f0 = nuis_cfg.clone();
-            f0.seed = cfg.forest.seed.wrapping_add(3000 + k as u64);
-            let rf0 = RegressionForest::fit(&train_x0, &train_y0, f0, None)?;
-            rf0.predict(&test_x, false)?.predictions
-        } else {
-            vec![mean(&train_y0); test_x.len()]
+        let features = crate::FeatureStore::from_rows(&train_x, fc.max_bins)?;
+        let pw = RegressionForest::predict_fold(&features, &train_w, &fc, &test_x)?;
+        if residual {
+            fc.seed = cfg.forest.seed.wrapping_add(2000 + k as u64);
+            let pm = RegressionForest::predict_fold(&features, &train_y, &fc, &test_x)?;
+            for (pos, &i) in test_idx.iter().enumerate() {
+                e_hat[i] = if is_binary_w {
+                    pw[pos].clamp(eps, 1. - eps)
+                } else {
+                    pw[pos]
+                };
+                m_hat[i] = pm[pos];
+            }
+            continue;
+        }
+        let arm = |xx: &[Vec<f64>], yy: &[f64], offset: u64| -> Result<Vec<f64>> {
+            if xx.len() < 4 {
+                return Ok(vec![mean(yy); test_x.len()]);
+            }
+            let mut cfg_arm = nuis_cfg.clone();
+            cfg_arm.seed = cfg.forest.seed.wrapping_add(offset + k as u64);
+            let train = crate::FeatureStore::from_rows(xx, cfg_arm.max_bins)?;
+            RegressionForest::predict_fold(&train, yy, &cfg_arm, &test_x)
         };
-
-        let p1 = if train_x1.len() >= 4 {
-            let mut f1 = nuis_cfg.clone();
-            f1.seed = cfg.forest.seed.wrapping_add(4000 + k as u64);
-            let rf1 = RegressionForest::fit(&train_x1, &train_y1, f1, None)?;
-            rf1.predict(&test_x, false)?.predictions
-        } else {
-            vec![mean(&train_y1); test_x.len()]
-        };
-
+        let p0 = arm(&train_x0, &train_y0, 3000)?;
+        let p1 = arm(&train_x1, &train_y1, 4000)?;
         for (pos, &i) in test_idx.iter().enumerate() {
             e_hat[i] = if is_binary_w {
                 pw[pos].clamp(eps, 1.0 - eps)
             } else {
                 pw[pos]
             };
-            m_hat[i] = pm[pos];
+            m_hat[i] = p0[pos] + e_hat[i] * (p1[pos] - p0[pos]);
             mu0_hat[i] = p0[pos];
             mu1_hat[i] = p1[pos];
         }
@@ -222,7 +240,7 @@ pub fn fit_cate(
 
     // Construct cross-fitted AIPW doubly-robust scores
     let mut dr_scores = vec![0.0; n];
-    if is_binary_w {
+    if is_binary_w && !residual {
         for i in 0..n {
             let ei = e_hat[i];
             let wi = w[i];
@@ -232,8 +250,8 @@ pub fn fit_cate(
     }
 
     let (cate_hat, cate_se, ate_scores) = match cfg.method {
-        CateMethod::Po => {
-            // Stata 19 PO (Potential Outcomes / T-learner plug-in G-computation):
+        CateMethod::TLearner => {
+            // T-learner plug-in g-computation.
             // CATE = mu1_hat - mu0_hat; ATE & SE derived from cross-fitted PO contrast scores.
             let est: Vec<f64> = (0..n).map(|i| mu1_hat[i] - mu0_hat[i]).collect();
             let po_scores = est.clone();
@@ -246,22 +264,14 @@ pub fn fit_cate(
             (est, vec![f64::NAN; n], dr_scores)
         }
         CateMethod::DrLearner => {
-            // Stage 2: Fit honest RegressionForest on (X, Gamma_AIPW) and report OOB predictions + BLB SEs
+            // Stage 2: Fit honest RegressionForest on (X, Gamma_AIPW) and report OOB predictions
             let mut s2_cfg = cfg.forest.clone();
             s2_cfg.seed = cfg.forest.seed.wrapping_add(5000);
             let rf_dr = RegressionForest::fit(x, &dr_scores, s2_cfg, clusters)?;
-            let pred_full = rf_dr.predict(x, cfg.forest.ci_group_size >= 2)?;
-            let mut c_hat = Vec::with_capacity(n);
-            for i in 0..n {
-                c_hat.push(if rf_dr.oob_predictions[i].is_finite() {
-                    rf_dr.oob_predictions[i]
-                } else {
-                    pred_full.predictions[i]
-                });
-            }
-            (c_hat, pred_full.std_errors, dr_scores)
+            // A full-sample prediction (and its SE) is not an OOB prediction.
+            (rf_dr.oob_predictions, vec![f64::NAN; n], dr_scores)
         }
-        CateMethod::RLearner => {
+        CateMethod::Po | CateMethod::RLearner => {
             let opts = CausalForestOptions {
                 forest: cfg.forest.clone(),
                 stabilize_splits: true,
@@ -270,25 +280,20 @@ pub fn fit_cate(
                 nuisance_trees: 0,
             };
             let cf = CausalForest::fit(x, y, w, opts, clusters)?;
-            if !is_binary_w {
-                let ate = cf.average_treatment_effect(TargetSample::All)?;
-                dr_scores = ate.dr_scores;
-            } else {
-                for i in 0..n {
-                    let tau_i = if cf.oob_predictions[i].is_finite() {
-                        cf.oob_predictions[i]
-                    } else {
-                        0.0
-                    };
-                    let ei = e_hat[i];
-                    let resid = (y[i] - m_hat[i]) - (w[i] - ei) * tau_i;
-                    dr_scores[i] = tau_i + ((w[i] - ei) / (ei * (1.0 - ei))) * resid;
-                }
+            for i in 0..n {
+                mu0_hat[i] = m_hat[i] - e_hat[i] * cf.oob_predictions[i];
+                mu1_hat[i] = mu0_hat[i] + cf.oob_predictions[i];
             }
+            dr_scores = cf.average_treatment_effect(TargetSample::All)?.dr_scores;
             (cf.oob_predictions, cf.oob_std_errors, dr_scores)
         }
     };
 
+    if cate_hat.iter().chain(&ate_scores).any(|v| !v.is_finite()) {
+        return Err(CausalForestError::InvalidInput(
+            "missing OOB support or nonfinite scores; check overlap and tree count".into(),
+        ));
+    }
     let ate_est = mean(&ate_scores);
     let psi: Vec<f64> = ate_scores.iter().map(|&g| g - ate_est).collect();
     let ate_se = influence_std_error(&psi, cluster_idx.as_ref());
@@ -430,7 +435,7 @@ pub fn best_linear_projection(
             format!("X{}", j - 1)
         };
         let se = fit.std_errors[j];
-        let stat = if se > 1e-15 { fit.coef[j] / se } else { 0.0 };
+        let stat = if se > 0.0 { fit.coef[j] / se } else { f64::NAN };
         terms.push(RegressionTerm {
             name,
             estimate: fit.coef[j],
@@ -440,17 +445,19 @@ pub fn best_linear_projection(
         });
     }
 
-    // Joint Wald test on slopes 1..p
+    let active: Vec<_> = (1..p).filter(|j| !fit.aliased.contains(j)).collect();
+    let k = active.len();
+    // Joint Wald test on estimable slopes
     let (wald_stat, wald_p_value) = if k > 0 {
         let mut sub_v = Mat::zeros(k, k);
         for a in 0..k {
             for b in 0..k {
-                sub_v.set(a, b, fit.vcov.get(a + 1, b + 1));
+                sub_v.set(a, b, fit.vcov.get(active[a], active[b]));
             }
         }
         let inv_v = spd_inv(&sub_v)?;
-        let slopes = &fit.coef[1..p];
-        let tmp = inv_v.mul_vec(slopes)?;
+        let slopes: Vec<_> = active.iter().map(|&i| fit.coef[i]).collect();
+        let tmp = inv_v.mul_vec(&slopes)?;
         let stat: f64 = slopes.iter().zip(tmp.iter()).map(|(a, b)| a * b).sum();
         (stat.max(0.0), chi2_sf(stat.max(0.0), k))
     } else {
@@ -482,7 +489,7 @@ pub fn test_calibration(
     clusters: Option<&[i64]>,
 ) -> Result<CalibrationResult> {
     let n = y_cent.len();
-    if n < 5 || w_cent.len() != n || tau_hat.len() != n {
+    if clusters.is_some_and(|c| c.len() != n) || n < 5 || w_cent.len() != n || tau_hat.len() != n {
         return Err(CausalForestError::InvalidInput(
             "invalid lengths for test_calibration".to_string(),
         ));
@@ -686,7 +693,7 @@ pub fn gates(
                 .sum::<f64>()
                 .max(0.0)
         }
-        Err(_) => 0.0,
+        Err(_) => f64::NAN,
     };
 
     Ok(GatesResult {
@@ -696,7 +703,11 @@ pub fn gates(
         most_minus_least_z: diff_z,
         most_minus_least_p: two_sided_normal_p(diff_z),
         heterogeneity_wald_stat: wald_stat,
-        heterogeneity_wald_p: chi2_sf(wald_stat, df),
+        heterogeneity_wald_p: if wald_stat.is_finite() {
+            chi2_sf(wald_stat, df)
+        } else {
+            f64::NAN
+        },
     })
 }
 
@@ -726,7 +737,21 @@ pub fn clan(
     n_groups: usize,
     var_names: Option<&[String]>,
 ) -> Result<Vec<ClanVariable>> {
+    clan_with_clusters(x, tau_hat, n_groups, var_names, None)
+}
+
+/// CLAN with cluster-level sandwich inference for the top-minus-bottom contrast.
+pub fn clan_with_clusters(
+    x: &[Vec<f64>],
+    tau_hat: &[f64],
+    n_groups: usize,
+    var_names: Option<&[String]>,
+    clusters: Option<&[i64]>,
+) -> Result<Vec<ClanVariable>> {
     let n = x.len();
+    let cluster_idx = clusters
+        .map(|ids| ClusterIndex::from_ids(ids, n))
+        .transpose()?;
     if n < n_groups || tau_hat.len() != n {
         return Err(CausalForestError::DimensionMismatch(
             "x rows != tau_hat len for CLAN".to_string(),
@@ -776,7 +801,26 @@ pub fn clan(
         let se = ((group_stds[0] * group_stds[0]) / n0
             + (group_stds[last] * group_stds[last]) / n1)
             .sqrt();
-        let stat = if se > 1e-15 { diff / se } else { 0.0 };
+        let se = if let Some(cl) = cluster_idx.as_ref() {
+            let psi: Vec<_> = g_idx
+                .iter()
+                .enumerate()
+                .map(|(i, &g)| {
+                    let scale = if g == last {
+                        1. / n1
+                    } else if g == 0 {
+                        -1. / n0
+                    } else {
+                        0.
+                    };
+                    n as f64 * scale * (x[i][j] - group_means[g])
+                })
+                .collect();
+            influence_std_error(&psi, Some(cl))
+        } else {
+            se
+        };
+        let stat = if se > 0. { diff / se } else { f64::NAN };
         out.push(ClanVariable {
             name,
             group_means,
@@ -970,4 +1014,86 @@ fn compute_rate_and_toc(
     }
 
     (est_sum, toc_curve)
+}
+
+/// Cross-fitted AIPW for binary outcomes and categorical adjustment.
+/// Each byte is 4 * stratum + 2 * treatment + outcome. Strata must be
+/// consecutive from zero. Fold membership is row index modulo K, so shuffle
+/// first if order is informative. Returns (estimate, iid score SE) overall
+/// followed by the same pair in each stratum.
+pub fn stratified_aipw<const K: usize>(cells: &[u8]) -> Result<Vec<[f64; 2]>> {
+    if !(2..=64).contains(&K) || cells.len() < K {
+        return Err(CausalForestError::InvalidInput(
+            "need 2..64 nonempty folds".into(),
+        ));
+    }
+    // Keep independent fold histograms in cache. No row-level score array.
+    let mut hist = [[0usize; 256]; K];
+    let (blocks, tail) = cells.as_chunks::<K>();
+    // Ordered panels often repeat the same cell across consecutive folds.
+    // Interleave eight streams of complete folds to break counter dependencies.
+    let streams = 8;
+    let size = blocks.len() / streams;
+    let (full, remaining) = blocks.split_at(size * streams);
+    for offset in 0..size {
+        for j in 0..streams {
+            for (counts, &cell) in hist.iter_mut().zip(&full[j * size + offset]) {
+                counts[cell as usize] += 1;
+            }
+        }
+    }
+    for block in remaining {
+        for (counts, &cell) in hist.iter_mut().zip(block) {
+            counts[cell as usize] += 1;
+        }
+    }
+    for (counts, &cell) in hist.iter_mut().zip(tail) {
+        counts[cell as usize] += 1;
+    }
+    let mut totals = [0usize; 256];
+    for fold in &hist {
+        for (t, x) in totals.iter_mut().zip(fold) {
+            *t += x;
+        }
+    }
+    let groups = 1 + totals.iter().rposition(|&x| x > 0).unwrap_or(0) / 4;
+    let mut moments = vec![[0.; 3]; groups + 1];
+    for g in 0..groups {
+        let i = g * 4;
+        for (f, h) in hist.iter().enumerate() {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|k| (totals[i + k] - h[i + k]) as f64);
+            if a + b == 0. || c + d == 0. {
+                return Err(CausalForestError::InvalidInput(format!(
+                    "no training overlap in stratum {g}, fold {f}"
+                )));
+            }
+            let e = (c + d) / (a + b + c + d);
+            let m0 = b / (a + b);
+            let m1 = d / (c + d);
+            let delta = m1 - m0;
+            for (k, s) in [
+                delta + m0 / (1. - e),
+                delta - (1. - m0) / (1. - e),
+                delta - m1 / e,
+                delta + (1. - m1) / e,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let n = h[i + k] as f64;
+                for j in [0, g + 1] {
+                    moments[j][0] += n;
+                    moments[j][1] += n * s;
+                    moments[j][2] += n * s * s;
+                }
+            }
+        }
+    }
+    Ok(moments
+        .into_iter()
+        .map(|[n, sum, sq]| {
+            let avg = sum / n;
+            [avg, ((sq / n - avg * avg).max(0.) / (n - 1.)).sqrt()]
+        })
+        .collect())
 }

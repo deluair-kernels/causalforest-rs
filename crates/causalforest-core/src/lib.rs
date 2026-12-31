@@ -1,6 +1,6 @@
 //! Pure `std` Rust high-throughput Generalized Random Forests (`grf`), `ranger` forests,
 //! Stata 19 `cate` cross-fitted estimators, heterogeneity inference (`BLP`, `GATES`, `CLAN`, `RATE`),
-//! exact depth-$k$ optimal policy trees (`policy_tree`), and zero-copy Arrow IPC / Parquet / CSV I/O.
+//! exact depth-$k$ optimal policy trees (`policy_tree`), and numeric Arrow IPC / Parquet / CSV I/O.
 //!
 //! # Key Estimators & Features
 //! - **Generalized Random Forests (`grf`)**: Honest sample-splitting `CausalForest` (Robinson
@@ -15,8 +15,8 @@
 //! - **Stata 19 `cate` & Inference (`cate`)**: Cross-fitted `PO` (T-learner), `AIPW`, `DR-learner`,
 //!   and `R-learner`, plus Chernozhukov et al. (2018) `BLP`, `test_calibration`, `GATES`, `CLAN`,
 //!   and Yadlowsky et al. (2025) `RATE` (`AUTOC` / `QINI` / `TOC`).
-//! - **Optimal Policy Assignment (`policy`)**: Athey & Wager (2021) exact depth-$k$ (`k <= 3`)
-//!   globally optimal policy trees via regret-monotonicity branch-and-bound DP.
+//! - **Optimal Policy Assignment (`policy`)**: Athey & Wager (2021) exact depth-$k$ (`k <= 64`)
+//!   globally optimal policy trees via regret-monotonicity branch and bound.
 //! - **Zero-Dependency Columnar I/O (`arrow_io`)**: Pure-Rust `ARROW1` Arrow IPC reader/writer,
 //!   minimal `PAR1` Parquet reader (`PLAIN`/`RLE_DICTIONARY`, `UNCOMPRESSED`/`GZIP`), and CSV parser.
 
@@ -47,7 +47,7 @@ pub use grf::{
     InstrumentalForest, LocalLinearForest, MultiArmCausalForest, MultiArmPrediction, TargetSample,
 };
 pub use json::JsonValue;
-pub use linalg::{weighted_ols_sandwich, weighted_ridge, Mat, OlsFit};
+pub use linalg::{weighted_ols, weighted_ols_sandwich, weighted_ridge, Covariance, Mat, OlsFit};
 pub use policy::{
     binary_rewards_from_dr, fit_policy_tree, PolicyNode, PolicyTree, PolicyTreeConfig,
 };

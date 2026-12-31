@@ -100,7 +100,16 @@ impl ForestConfig {
                 self.alpha
             )));
         }
-        if self.min_node_size == 0 {
+        if self.max_bins > 256
+            || self.ci_group_size == 0
+            || (self.ci_group_size > 1 && self.sample_fraction > 0.5)
+            || self.n_trees.checked_add(self.ci_group_size - 1).is_none()
+        {
+            return Err(CausalForestError::InvalidInput(
+                "invalid bin or group count, or BLB sample fraction above half".into(),
+            ));
+        }
+        if self.min_node_size == 0 || self.min_node_size > usize::MAX / 2 {
             return Err(CausalForestError::InvalidInput(
                 "min_node_size must be >= 1".to_string(),
             ));
@@ -371,6 +380,15 @@ pub fn build_sampling_plans(
     let ci_g = cfg.ci_group_size.max(1);
     let n_groups = n_trees / ci_g;
     let mut plans = Vec::with_capacity(n_trees);
+    let mut membership = vec![];
+    if let Some(cl) = clusters {
+        membership.resize(n_obs, 0);
+        for (g, rows) in cl.members.iter().enumerate() {
+            for &i in rows {
+                membership[i] = g;
+            }
+        }
+    }
 
     for g in 0..n_groups {
         let mut g_rng = Rng::from_stream(cfg.seed ^ 0xA076_1D64_78BD_642F, g as u64);
@@ -417,7 +435,6 @@ pub fn build_sampling_plans(
                     let chosen_c = t_rng.sample_slice_without_replacement(hc, target_c);
                     let mut obs = Vec::new();
                     for c_idx in chosen_c {
-                        // Draw 1 or all? Draw up to cluster size proportionally
                         obs.extend_from_slice(&cl.members[c_idx]);
                     }
                     obs
@@ -450,9 +467,18 @@ pub fn build_sampling_plans(
                 // subsample is already random order; split into split_n and rest
                 let split_n = ((shuffled.len() as f64 * cfg.honesty_fraction).floor() as usize)
                     .clamp(1, shuffled.len().saturating_sub(1).max(1));
-                let honest = shuffled.split_off(split_n);
+                // Sampled clusters occupy contiguous runs. Never split one across roles.
+                let cut = if clusters.is_some() {
+                    (1..shuffled.len())
+                        .filter(|&i| membership[shuffled[i - 1]] != membership[shuffled[i]])
+                        .min_by_key(|&i| i.abs_diff(split_n))
+                        .unwrap_or(shuffled.len())
+                } else {
+                    split_n
+                };
+                let honest = shuffled.split_off(cut);
                 if honest.is_empty() {
-                    (shuffled.clone(), shuffled)
+                    (Vec::new(), shuffled)
                 } else {
                     (shuffled, honest)
                 }
@@ -862,56 +888,37 @@ pub fn infinitesimal_jackknife_variance(
     var_trees /= (b_len - 1) as f64;
 
     // Cov_b(N_ib, tau_b) = (1 / B) * sum_b N_ib * (tau_b - tau_bar)
-    // Wait: sum_i (1/B * sum_{b: i in S_b} d_b)^2
-    let mut cov_sum = vec![0.0; n_obs];
-    let mut total_excluded = 0usize;
-    for (b, tree) in trees.iter().enumerate() {
-        let d = centered[b];
-        total_excluded += tree.n_excluded;
-        for (w_idx, &word) in tree.oob_bitset.iter().enumerate() {
-            let mut w = word;
-            let base = w_idx << 6;
-            while w != 0 {
-                let tz = w.trailing_zeros() as usize;
-                let i = base + tz;
-                if i < n_obs {
-                    cov_sum[i] += d;
+    // Cluster sampling has one inclusion indicator per cluster, independent of size.
+    let units = clusters.map_or(n_obs, |c| c.members.len());
+    let mut cov_sum = vec![0.0; units];
+    let mut included = 0usize;
+    for (tree, d) in trees.iter().zip(centered) {
+        if let Some(cl) = clusters {
+            for (sum, members) in cov_sum.iter_mut().zip(&cl.members) {
+                if !tree.is_oob(members[0]) {
+                    *sum += d;
+                    included += 1;
                 }
-                w &= w - 1;
+            }
+        } else {
+            included += tree.n_excluded;
+            for (block, &word) in tree.oob_bitset.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    cov_sum[block * 64 + bits.trailing_zeros() as usize] += d;
+                    bits &= bits - 1;
+                }
             }
         }
     }
-    let inv_b = 1.0 / b_len as f64;
-    let avg_s = total_excluded as f64 / b_len as f64;
-    let s_frac = (avg_s / n_obs as f64).clamp(0.0, 1.0);
-
-    let raw_ij = if let Some(cl) = clusters {
-        let mut total = 0.0;
-        for members in &cl.members {
-            let mut cl_cov = 0.0;
-            for &i in members {
-                cl_cov += cov_sum[i] * inv_b;
-            }
-            total += cl_cov * cl_cov;
-        }
-        total
-    } else {
-        cov_sum
-            .iter()
-            .map(|&s| {
-                let c = s * inv_b;
-                c * c
-            })
-            .sum::<f64>()
-    };
-
-    // Finite-B Monte Carlo bias correction: n * s/n * (1 - s/n) * var_trees / B
-    // Note: in Wager-Hastie-Efron (2014), for subsampling without replacement of size s,
-    // Cov(N_ib, tau_b) scales as (1 - s/n); bias term is (n_units * s_frac * (1 - s_frac)) * var_trees / B
-    let n_units = clusters.map_or(n_obs, |c| c.members.len()) as f64;
-    let bias = n_units * s_frac * (1.0 - s_frac) * var_trees / b_len as f64;
-    let scale = 1.0 / (1.0 - s_frac).powi(2).max(1e-6);
-    ((raw_ij * scale) - bias).max(1e-16)
+    let b = b_len as f64;
+    let frac = included as f64 / b / units as f64;
+    if !(0.0..1.0).contains(&frac) || frac == 0.0 {
+        return f64::NAN;
+    }
+    let raw = cov_sum.iter().map(|s| (s / b).powi(2)).sum::<f64>();
+    let bias = units as f64 * frac * (1.0 - frac) * var_trees / b;
+    ((raw - bias) / (1.0 - frac).powi(2)).max(0.0)
 }
 
 /// Computes minimum valid child size given `cfg.min_node_size` and `cfg.alpha`.

@@ -84,7 +84,7 @@ impl ColumnTable {
         let header_line = lines
             .next()
             .ok_or_else(|| CausalForestError::InvalidInput("empty CSV input".to_string()))?;
-        let headers = parse_csv_row(header_line);
+        let headers = parse_csv_row(header_line.trim_start_matches('\u{feff}'))?;
         if headers.is_empty() {
             return Err(CausalForestError::InvalidInput(
                 "CSV header contains no columns".to_string(),
@@ -93,17 +93,29 @@ impl ColumnTable {
         let n_cols = headers.len();
         let mut cols: Vec<Vec<f64>> = vec![Vec::new(); n_cols];
         for (row_idx, line) in lines.enumerate() {
-            let fields = parse_csv_row(line);
-            if fields.len() != n_cols {
-                return Err(CausalForestError::DimensionMismatch(format!(
-                    "CSV row {} has {} fields, expected {n_cols}",
-                    row_idx + 1,
-                    fields.len()
-                )));
-            }
-            for (c, raw) in fields.iter().enumerate() {
+            let quoted;
+            let mut simple;
+            let mut escaped;
+            let fields: &mut dyn Iterator<Item = &str> = if line.contains('"') {
+                quoted = parse_csv_row(line)?;
+                escaped = quoted.iter().map(String::as_str);
+                &mut escaped
+            } else {
+                simple = line.split(',');
+                &mut simple
+            };
+            let mut count = 0;
+            for (c, raw) in fields.enumerate() {
+                count += 1;
+                if c >= n_cols {
+                    break;
+                }
                 let trimmed = raw.trim();
                 let val = if trimmed.is_empty()
+                    || trimmed == "."
+                    || (trimmed.len() == 2
+                        && trimmed.starts_with('.')
+                        && trimmed.as_bytes()[1].is_ascii_lowercase())
                     || trimmed.eq_ignore_ascii_case("na")
                     || trimmed.eq_ignore_ascii_case("nan")
                     || trimmed.eq_ignore_ascii_case("null")
@@ -119,6 +131,12 @@ impl ColumnTable {
                     })?
                 };
                 cols[c].push(val);
+            }
+            if count != n_cols {
+                return Err(CausalForestError::DimensionMismatch(format!(
+                    "CSV row {} expected {n_cols} fields",
+                    row_idx + 1
+                )));
             }
         }
         let pairs: Vec<(String, Vec<f64>)> = headers.into_iter().zip(cols).collect();
@@ -145,37 +163,32 @@ impl ColumnTable {
     }
 }
 
-fn parse_csv_row(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_quotes {
-            if b == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    cur.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_quotes = false;
-            } else {
-                cur.push(b as char);
+fn parse_csv_row(line: &str) -> Result<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut value = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                value.push('"');
             }
-        } else if b == b'"' {
-            in_quotes = true;
-        } else if b == b',' {
-            out.push(cur.trim().to_string());
-            cur.clear();
-        } else if b != b'\r' {
-            cur.push(b as char);
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                fields.push(value.trim().to_owned());
+                value.clear();
+            }
+            _ => value.push(c),
         }
-        i += 1;
     }
-    out.push(cur.trim().to_string());
-    out
+    if quoted {
+        return Err(CausalForestError::InvalidInput(
+            "unterminated quoted CSV field".into(),
+        ));
+    }
+    fields.push(value.trim().to_owned());
+    Ok(fields)
 }
 
 // ============================================================================

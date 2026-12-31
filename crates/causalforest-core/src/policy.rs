@@ -79,6 +79,11 @@ impl PolicyTree {
                     self.n_features
                 )));
             }
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(CausalForestError::InvalidInput(format!(
+                    "nonfinite policy row {r}"
+                )));
+            }
             out.push(self.predict_row(row));
         }
         Ok(out)
@@ -88,7 +93,7 @@ impl PolicyTree {
 /// Configuration for [`fit_policy_tree`].
 #[derive(Debug, Clone)]
 pub struct PolicyTreeConfig {
-    /// Tree depth (`0..=3` supported for exact global optimization; default `2`).
+    /// Tree depth (`0..=64` supported for exact global optimization; default `2`).
     pub depth: usize,
     /// Minimum observations per terminal leaf (`>= 1`, default `1`).
     pub min_node_size: usize,
@@ -125,9 +130,9 @@ pub fn fit_policy_tree(
             "X and gamma must have the same non-zero row count".to_string(),
         ));
     }
-    if cfg.depth > 3 {
+    if cfg.depth > 64 {
         return Err(CausalForestError::InvalidInput(format!(
-            "exact policy_tree supports depth 0..=3 (got {})",
+            "exact policy_tree supports depth 0..=64 (got {})",
             cfg.depth
         )));
     }
@@ -187,6 +192,12 @@ pub fn fit_policy_tree(
         }
     }
 
+    if !max_reward_sum.is_finite() || !regrets.iter().sum::<f64>().is_finite() {
+        return Err(CausalForestError::NumericalFailure(
+            "reward range overflow".into(),
+        ));
+    }
+
     // Pre-sort observation indices per feature j once
     let mut sorted_by_feat: Vec<Vec<usize>> = Vec::with_capacity(p);
     for col in &flat_x_cols {
@@ -196,7 +207,7 @@ pub fn fit_policy_tree(
     }
 
     let subset_all: Vec<usize> = (0..n).collect();
-    let (best_regret, root) = solve_exact(
+    let (_, root) = solve_exact(
         &subset_all,
         &sorted_by_feat,
         &flat_x_cols,
@@ -208,15 +219,21 @@ pub fn fit_policy_tree(
         f64::INFINITY,
     );
 
-    let total_reward = max_reward_sum - best_regret;
-    Ok(PolicyTree {
+    let mut tree = PolicyTree {
         root,
         depth: cfg.depth,
         n_actions: k,
         n_features: p,
-        total_reward,
-        mean_reward: total_reward / n as f64,
-    })
+        total_reward: 0.,
+        mean_reward: 0.,
+    };
+    tree.total_reward = x
+        .iter()
+        .zip(gamma)
+        .map(|(row, rewards)| rewards[tree.predict_row(row)])
+        .sum();
+    tree.mean_reward = tree.total_reward / n as f64;
+    Ok(tree)
 }
 
 fn solve_depth0(subset: &[usize], regrets: &[f64], k: usize) -> (f64, usize) {
@@ -252,7 +269,7 @@ fn solve_depth1(
     let (mut best_r, best_a0) = solve_depth0(subset, regrets, k);
     let mut best_node = PolicyNode::Leaf { action: best_a0 };
 
-    if n_sub < 2 * min_node_size {
+    if n_sub < min_node_size.saturating_mul(2) {
         return (best_r, best_node);
     }
 
@@ -285,7 +302,7 @@ fn solve_depth1(
             distinct_step += 1;
             if split_step > 1
                 && !distinct_step.is_multiple_of(split_step)
-                && (l_n + split_step < n_sub)
+                && (split_step < n_sub - l_n)
             {
                 continue;
             }
@@ -308,11 +325,18 @@ fn solve_depth1(
                 }
             }
             let cand_r = l_best_r + r_best_r;
-            if cand_r + 1e-12 < best_r {
+            if cand_r < best_r {
                 best_r = cand_r;
                 best_node = PolicyNode::Split {
                     split_var: var,
-                    split_val: 0.5 * (xi + xn),
+                    split_val: {
+                        let m = xi.midpoint(xn);
+                        if m < xn {
+                            m
+                        } else {
+                            xi
+                        }
+                    },
                     left: Box::new(PolicyNode::Leaf { action: l_best_a }),
                     right: Box::new(PolicyNode::Leaf { action: r_best_a }),
                 };
@@ -334,7 +358,7 @@ fn solve_exact(
     split_step: usize,
     budget: f64,
 ) -> (f64, PolicyNode) {
-    if depth == 0 || subset.len() < 2 * min_node_size {
+    if depth == 0 || subset.len() < min_node_size.saturating_mul(2) {
         let (r, a) = solve_depth0(subset, regrets, k);
         return (r, PolicyNode::Leaf { action: a });
     }
@@ -350,30 +374,34 @@ fn solve_exact(
         );
     }
 
-    // Initialize upper bound with shallower optimal solution (or depth-1 solution)
-    let (mut best_r, mut best_node) = solve_exact(
+    // Each subtree may stop early, so a stump provides a sufficient initial bound.
+    let (mut best_r, mut best_node) = solve_depth1(
         subset,
         sorted_by_feat,
         x_cols,
         regrets,
         k,
-        depth - 1,
         min_node_size,
         split_step,
-        budget,
     );
     best_r = best_r.min(budget);
-
+    if best_r <= 0. {
+        return (best_r, best_node);
+    }
     let n_sub = subset.len();
     let max_idx = subset.iter().copied().max().unwrap_or(0) + 1;
     let mut is_left = vec![false; max_idx];
     let p = sorted_by_feat.len();
 
+    let mut left_sorted = vec![Vec::new(); p];
+    let mut right_sorted = vec![Vec::new(); p];
     for (var, ord) in sorted_by_feat.iter().enumerate() {
+        is_left.fill(false);
         let col = &x_cols[var];
         let mut distinct_step = 0usize;
         for pos in 0..(n_sub - 1) {
             let idx = ord[pos];
+            is_left[idx] = true;
             let l_n = pos + 1;
             let r_n = n_sub - l_n;
             let xi = col[idx];
@@ -384,7 +412,7 @@ fn solve_exact(
             distinct_step += 1;
             if split_step > 1
                 && !distinct_step.is_multiple_of(split_step)
-                && (l_n + split_step < n_sub)
+                && (split_step < n_sub - l_n)
             {
                 continue;
             }
@@ -393,16 +421,13 @@ fn solve_exact(
             }
 
             // Build L and R index slices and filtered sorted feature lists
-            is_left.fill(false);
-            for &id in &ord[..=pos] {
-                is_left[id] = true;
-            }
+
             let left_sub = &ord[..=pos];
             let right_sub = &ord[(pos + 1)..];
 
-            let mut left_sorted = vec![Vec::with_capacity(l_n); p];
-            let mut right_sorted = vec![Vec::with_capacity(r_n); p];
             for fj in 0..p {
+                left_sorted[fj].clear();
+                right_sorted[fj].clear();
                 for &id in &sorted_by_feat[fj] {
                     if is_left[id] {
                         left_sorted[fj].push(id);
@@ -423,7 +448,7 @@ fn solve_exact(
                 split_step,
                 best_r,
             );
-            if r_left >= best_r - 1e-12 {
+            if r_left >= best_r {
                 // Under min_node_size == 1 and exact search, regret(L) is monotone non-decreasing as L grows!
                 if min_node_size == 1 && split_step == 1 {
                     break;
@@ -443,11 +468,18 @@ fn solve_exact(
                 rem_budget,
             );
             let total = r_left + r_right;
-            if total + 1e-12 < best_r {
+            if total < best_r {
                 best_r = total;
                 best_node = PolicyNode::Split {
                     split_var: var,
-                    split_val: 0.5 * (xi + xn),
+                    split_val: {
+                        let m = xi.midpoint(xn);
+                        if m < xn {
+                            m
+                        } else {
+                            xi
+                        }
+                    },
                     left: Box::new(left_tree),
                     right: Box::new(right_tree),
                 };

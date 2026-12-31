@@ -102,17 +102,8 @@ impl<'a> SplitCriterion for RegressionSplit<'a> {
         let mut found = false;
 
         let use_bins = n > BIN_SPLIT_THRESHOLD && cfg.max_bins >= 2;
-        let max_b = cfg.max_bins.max(2);
-        let mut cnt = if use_bins {
-            vec![0usize; max_b]
-        } else {
-            Vec::new()
-        };
-        let mut sum_y = if use_bins {
-            vec![0.0; max_b]
-        } else {
-            Vec::new()
-        };
+        let mut cnt = [0usize; 256];
+        let mut sum_y = [0.; 256];
         let mut sorted_buf: Vec<(f64, f64)> = if use_bins {
             Vec::new()
         } else {
@@ -233,6 +224,29 @@ impl RegressionForest {
     ) -> Result<Self> {
         let features = FeatureStore::from_rows(x, cfg.max_bins)?;
         Self::fit_with_features(&features, y, cfg, clusters)
+    }
+
+    // Inputs already checked by fit_cate. Fold predictions need neither training
+    // OOB traversals nor a retained copy of the regression targets.
+    pub(crate) fn predict_fold(
+        features: &FeatureStore,
+        y: &[f64],
+        cfg: &ForestConfig,
+        test: &[Vec<f64>],
+    ) -> Result<Vec<f64>> {
+        cfg.validate(features.n_obs, features.n_features)?;
+        let plans = build_sampling_plans(features.n_obs, cfg, None);
+        let trees = build_forest_trees(features, &RegressionSplit { y }, &plans, cfg);
+        Ok(predict_scalar_test_internal(
+            &trees,
+            features.n_obs,
+            features.n_features,
+            test,
+            cfg,
+            None,
+            false,
+        )?
+        .predictions)
     }
 
     /// Fits a [`RegressionForest`] reusing a pre-built [`FeatureStore`].
