@@ -367,6 +367,35 @@ fn test_causal_survival_forest_rmst_and_surv_prob() {
         pred.predictions[0],
         pred.predictions[1]
     );
+
+    let csf_prob = CausalSurvivalForest::fit(
+        &x,
+        &time,
+        &status,
+        &w,
+        CausalSurvivalTarget::SurvivalProbability { horizon: 1.0 },
+        cfg,
+        None,
+    )
+    .expect("csf surv prob fit");
+    let ate_prob = csf_prob
+        .average_treatment_effect(TargetSample::All)
+        .expect("csf prob ate");
+    assert!(
+        ate_prob.estimate > 0.05,
+        "expected positive SurvivalProbability ATE, got {}",
+        ate_prob.estimate
+    );
+    assert!(ate_prob.std_error > 0.0);
+    let pred_prob = csf_prob
+        .predict(&[vec![0.8, 0.0, 0.0], vec![-0.8, 0.0, 0.0]], true)
+        .expect("csf prob pred");
+    assert!(
+        pred_prob.predictions[0] > pred_prob.predictions[1],
+        "expected larger SurvivalProbability gain for X0=0.8 ({}) than X0=-0.8 ({})",
+        pred_prob.predictions[0],
+        pred_prob.predictions[1]
+    );
 }
 
 #[test]

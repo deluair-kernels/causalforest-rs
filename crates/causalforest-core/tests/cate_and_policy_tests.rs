@@ -74,6 +74,51 @@ fn test_stata19_cate_po_aipw_dr_rlearner_and_gates_blp_clan_rate() {
         assert!(corr > 0.72, "{method:?} CATE corr too low: {corr}");
     }
 
+    // Verify Po and Aipw produce distinct ATE & scores (G-computation vs doubly-robust AIPW)
+    let po_res = fit_cate(
+        &x,
+        &y,
+        &w,
+        CateConfig {
+            method: CateMethod::Po,
+            n_folds: 4,
+            propensity_clip: 0.03,
+            forest: fcfg.clone(),
+        },
+        None,
+    )
+    .expect("po");
+    let aipw_res = fit_cate(
+        &x,
+        &y,
+        &w,
+        CateConfig {
+            method: CateMethod::Aipw,
+            n_folds: 4,
+            propensity_clip: 0.03,
+            forest: fcfg.clone(),
+        },
+        None,
+    )
+    .expect("aipw");
+    assert!(
+        (po_res.ate.estimate - aipw_res.ate.estimate).abs() > 1e-6,
+        "Po and Aipw ATE should differ"
+    );
+    assert_ne!(po_res.ate.dr_scores, aipw_res.ate.dr_scores);
+
+    // NaN/Inf rejection guards in cate.rs
+    let bad_dr = vec![f64::NAN; 10];
+    let ok_x = vec![vec![1.0, 2.0]; 10];
+    let ok_tau = (0..10).map(|i| i as f64).collect::<Vec<_>>();
+    assert!(best_linear_projection(&bad_dr, &ok_x, None, None).is_err());
+    assert!(gates(&bad_dr, &ok_tau, 2, None).is_err());
+    assert!(gates(&ok_tau, &bad_dr, 2, None).is_err());
+    assert!(clan(&ok_x, &bad_dr, 2, None).is_err());
+    assert!(
+        rank_average_treatment_effect(&bad_dr, &ok_tau, RateTarget::Autoc, 10, None, 1).is_err()
+    );
+
     // Detailed heterogeneity tests on R-learner
     let r_res = fit_cate(
         &x,

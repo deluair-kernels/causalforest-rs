@@ -1,6 +1,7 @@
 //! Zero-dependency CLI for `causalforest-rs`.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 use causalforest_core::{
     best_linear_projection, binary_rewards_from_dr, clan, fit_cate, fit_policy_tree, gates,
@@ -861,6 +862,11 @@ fn cmd_ingest(flags: &Flags) -> Result<()> {
 fn cmd_bench(flags: &Flags) -> Result<()> {
     let doc = load_json(flags)?;
     let x = req_field(&doc, "x")?.as_f64_matrix()?;
+    if x.is_empty() || x[0].is_empty() {
+        return Err(CausalForestError::InvalidInput(
+            "feature matrix 'x' must have at least 1 row and 1 column".to_string(),
+        ));
+    }
     let y = req_field(&doc, "y")?.as_f64_vec()?;
     let cfg = build_forest_cfg(flags, &doc);
     let threads_used = cfg.effective_threads();

@@ -390,6 +390,11 @@ impl<'a> Parser<'a> {
                                             "invalid surrogate hex".to_string(),
                                         )
                                     })?;
+                                    if !(0xDC00..=0xDFFF).contains(&low) {
+                                        return Err(CausalForestError::JsonParseError(
+                                            "invalid low surrogate code unit".to_string(),
+                                        ));
+                                    }
                                     let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
                                     let ch = char::from_u32(cp).ok_or_else(|| {
                                         CausalForestError::JsonParseError(

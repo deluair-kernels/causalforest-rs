@@ -1012,6 +1012,13 @@ impl QuantileForest {
                 "y length != n_obs".to_string(),
             ));
         }
+        for (i, &v) in y.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(CausalForestError::InvalidInput(format!(
+                    "non-finite y[{i}] = {v}"
+                )));
+            }
+        }
         if quantiles.is_empty()
             || quantiles
                 .iter()
@@ -1266,19 +1273,20 @@ fn find_best_logrank_split(
     };
     let m = grid.len();
 
-    // Map each observation in split_indices to its event/censoring bucket in 0..m
-    let mut t_bucket = vec![0usize; n];
+    // Map each observation in split_indices to its last at-risk bucket in 0..m (None if censored before grid[0])
+    let mut t_bucket: Vec<Option<usize>> = vec![None; n];
     let mut total_at_stop = vec![0usize; m];
     let mut total_ev = vec![0usize; m];
     for (pos, &idx) in split_indices.iter().enumerate() {
         let ti = time[idx];
-        let b = grid.partition_point(|&g| g < ti).min(m - 1);
-        t_bucket[pos] = b;
-        total_at_stop[b] += 1;
-        if status[idx] == 1 {
-            // Event at grid[b] (or last event bucket <= ti)
-            let eb = grid.partition_point(|&g| g <= ti).saturating_sub(1);
-            total_ev[eb] += 1;
+        let p_cnt = grid.partition_point(|&g| g <= ti);
+        if p_cnt > 0 {
+            let b = p_cnt - 1;
+            t_bucket[pos] = Some(b);
+            total_at_stop[b] += 1;
+            if status[idx] == 1 {
+                total_ev[b] += 1;
+            }
         }
     }
     let mut total_risk = vec![0usize; m];
@@ -1311,11 +1319,11 @@ fn find_best_logrank_split(
             for (pos, &idx) in split_indices.iter().enumerate() {
                 let fb = bins[idx] as usize;
                 cnt[fb] += 1;
-                let tb = t_bucket[pos];
-                bin_stop[fb * m + tb] += 1;
-                if status[idx] == 1 {
-                    let eb = grid.partition_point(|&g| g <= time[idx]).saturating_sub(1);
-                    bin_ev[fb * m + eb] += 1;
+                if let Some(tb) = t_bucket[pos] {
+                    bin_stop[fb * m + tb] += 1;
+                    if status[idx] == 1 {
+                        bin_ev[fb * m + tb] += 1;
+                    }
                 }
             }
             let mut l_n = 0usize;
@@ -1351,10 +1359,11 @@ fn find_best_logrank_split(
             for i in 0..(n - 1) {
                 let pos_i = order[i];
                 let idx = split_indices[pos_i];
-                l_stop[t_bucket[pos_i]] += 1;
-                if status[idx] == 1 {
-                    let eb = grid.partition_point(|&g| g <= time[idx]).saturating_sub(1);
-                    l_ev[eb] += 1;
+                if let Some(tb) = t_bucket[pos_i] {
+                    l_stop[tb] += 1;
+                    if status[idx] == 1 {
+                        l_ev[tb] += 1;
+                    }
                 }
                 let l_n = i + 1;
                 let r_n = n - l_n;
@@ -1666,22 +1675,19 @@ pub fn weighted_km_na(
     }
     let mut w_stop = vec![0.0; m];
     let mut w_ev = vec![0.0; m];
-    let mut w_tail = 0.0;
     for &(idx, w) in weights {
         let ti = time[idx];
-        if ti > grid[m - 1] {
-            w_tail += w;
-        } else {
-            let b = grid.partition_point(|&g| g < ti).min(m - 1);
+        let pos = grid.partition_point(|&g| g <= ti);
+        if pos > 0 {
+            let b = pos - 1;
             w_stop[b] += w;
             if status[idx] == 1 {
-                let eb = grid.partition_point(|&g| g <= ti).saturating_sub(1);
-                w_ev[eb] += w;
+                w_ev[b] += w;
             }
         }
     }
     let mut w_risk = vec![0.0; m];
-    let mut acc = w_tail;
+    let mut acc = 0.0;
     for k in (0..m).rev() {
         acc += w_stop[k];
         w_risk[k] = acc;

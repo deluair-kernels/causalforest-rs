@@ -83,6 +83,32 @@ pub fn fit_cate(
             "invalid dimensions or insufficient sample size (n >= 10) for CATE".to_string(),
         ));
     }
+    if x[0].is_empty() {
+        return Err(CausalForestError::InvalidInput(
+            "feature matrix x must have at least 1 column".to_string(),
+        ));
+    }
+    let p_cols = x[0].len();
+    for (i, row) in x.iter().enumerate() {
+        if row.len() != p_cols {
+            return Err(CausalForestError::DimensionMismatch(format!(
+                "x row {i} len {} != {p_cols}",
+                row.len()
+            )));
+        }
+        if row.iter().any(|v| !v.is_finite()) || !y[i].is_finite() || !w[i].is_finite() {
+            return Err(CausalForestError::InvalidInput(format!(
+                "non-finite input in x/y/w at row {i}"
+            )));
+        }
+    }
+    if !cfg.propensity_clip.is_finite() || cfg.propensity_clip <= 0.0 || cfg.propensity_clip >= 0.5
+    {
+        return Err(CausalForestError::InvalidInput(format!(
+            "propensity_clip {} must be in (0, 0.5)",
+            cfg.propensity_clip
+        )));
+    }
     if cfg.n_folds < 2 || cfg.n_folds > n {
         return Err(CausalForestError::InvalidInput(format!(
             "n_folds {} must be in [2, n]",
@@ -205,10 +231,19 @@ pub fn fit_cate(
         }
     }
 
-    let (cate_hat, cate_se) = match cfg.method {
-        CateMethod::Po | CateMethod::Aipw => {
+    let (cate_hat, cate_se, ate_scores) = match cfg.method {
+        CateMethod::Po => {
+            // Stata 19 PO (Potential Outcomes / T-learner plug-in G-computation):
+            // CATE = mu1_hat - mu0_hat; ATE & SE derived from cross-fitted PO contrast scores.
             let est: Vec<f64> = (0..n).map(|i| mu1_hat[i] - mu0_hat[i]).collect();
-            (est, vec![f64::NAN; n])
+            let po_scores = est.clone();
+            (est, vec![f64::NAN; n], po_scores)
+        }
+        CateMethod::Aipw => {
+            // AIPW: doubly-robust AIPW scores for ATE/SE & heterogeneity inference;
+            // CATE evaluated as mu1_hat - mu0_hat.
+            let est: Vec<f64> = (0..n).map(|i| mu1_hat[i] - mu0_hat[i]).collect();
+            (est, vec![f64::NAN; n], dr_scores)
         }
         CateMethod::DrLearner => {
             // Stage 2: Fit honest RegressionForest on (X, Gamma_AIPW) and report OOB predictions + BLB SEs
@@ -216,7 +251,6 @@ pub fn fit_cate(
             s2_cfg.seed = cfg.forest.seed.wrapping_add(5000);
             let rf_dr = RegressionForest::fit(x, &dr_scores, s2_cfg, clusters)?;
             let pred_full = rf_dr.predict(x, cfg.forest.ci_group_size >= 2)?;
-            // Use OOB for point estimate when finite, fallback to full prediction
             let mut c_hat = Vec::with_capacity(n);
             for i in 0..n {
                 c_hat.push(if rf_dr.oob_predictions[i].is_finite() {
@@ -225,7 +259,7 @@ pub fn fit_cate(
                     pred_full.predictions[i]
                 });
             }
-            (c_hat, pred_full.std_errors)
+            (c_hat, pred_full.std_errors, dr_scores)
         }
         CateMethod::RLearner => {
             let opts = CausalForestOptions {
@@ -240,7 +274,6 @@ pub fn fit_cate(
                 let ate = cf.average_treatment_effect(TargetSample::All)?;
                 dr_scores = ate.dr_scores;
             } else {
-                // Recompute refined R-learner AIPW scores using tau_hat
                 for i in 0..n {
                     let tau_i = if cf.oob_predictions[i].is_finite() {
                         cf.oob_predictions[i]
@@ -252,12 +285,12 @@ pub fn fit_cate(
                     dr_scores[i] = tau_i + ((w[i] - ei) / (ei * (1.0 - ei))) * resid;
                 }
             }
-            (cf.oob_predictions, cf.oob_std_errors)
+            (cf.oob_predictions, cf.oob_std_errors, dr_scores)
         }
     };
 
-    let ate_est = mean(&dr_scores);
-    let psi: Vec<f64> = dr_scores.iter().map(|&g| g - ate_est).collect();
+    let ate_est = mean(&ate_scores);
+    let psi: Vec<f64> = ate_scores.iter().map(|&g| g - ate_est).collect();
     let ate_se = influence_std_error(&psi, cluster_idx.as_ref());
     let z = if ate_se > 1e-15 {
         ate_est / ate_se
@@ -272,7 +305,7 @@ pub fn fit_cate(
             std_error: ate_se,
             z_stat: z,
             p_value: two_sided_normal_p(z),
-            dr_scores,
+            dr_scores: ate_scores,
         },
         cate_hat,
         cate_se,
@@ -362,9 +395,19 @@ pub fn best_linear_projection(
     let p = k + 1;
     let mut flat = Vec::with_capacity(n * p);
     for (i, row) in covariates.iter().enumerate() {
+        if !dr_scores[i].is_finite() {
+            return Err(CausalForestError::InvalidInput(format!(
+                "non-finite dr_scores[{i}] in BLP"
+            )));
+        }
         if row.len() != k {
             return Err(CausalForestError::DimensionMismatch(format!(
                 "covariate row {i} len != {k}"
+            )));
+        }
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err(CausalForestError::InvalidInput(format!(
+                "non-finite covariate in BLP row {i}"
             )));
         }
         flat.push(1.0);
@@ -444,7 +487,9 @@ pub fn test_calibration(
             "invalid lengths for test_calibration".to_string(),
         ));
     }
-    let valid: Vec<usize> = (0..n).filter(|&i| tau_hat[i].is_finite()).collect();
+    let valid: Vec<usize> = (0..n)
+        .filter(|&i| tau_hat[i].is_finite() && y_cent[i].is_finite() && w_cent[i].is_finite())
+        .collect();
     if valid.len() < 5 {
         return Err(CausalForestError::InvalidInput(
             "insufficient finite tau_hat predictions".to_string(),
@@ -542,6 +587,13 @@ pub fn assign_quantile_groups(scores: &[f64], n_groups: usize) -> Result<Vec<usi
             "n_groups ({n_groups}) must be >= 2 and <= n ({n})"
         )));
     }
+    for (i, &s) in scores.iter().enumerate() {
+        if !s.is_finite() {
+            return Err(CausalForestError::InvalidInput(format!(
+                "non-finite score at index {i}"
+            )));
+        }
+    }
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| scores[a].total_cmp(&scores[b]).then_with(|| a.cmp(&b)));
     let mut groups = vec![0usize; n];
@@ -563,6 +615,13 @@ pub fn gates(
         return Err(CausalForestError::DimensionMismatch(
             "tau_hat len != dr_scores len".to_string(),
         ));
+    }
+    for (i, &g) in dr_scores.iter().enumerate() {
+        if !g.is_finite() {
+            return Err(CausalForestError::InvalidInput(format!(
+                "non-finite dr_scores[{i}] in GATES"
+            )));
+        }
     }
     let g_idx = assign_quantile_groups(tau_hat, n_groups)?;
     let mut flat = vec![0.0; n * n_groups];
@@ -673,7 +732,24 @@ pub fn clan(
             "x rows != tau_hat len for CLAN".to_string(),
         ));
     }
+    if x.is_empty() || x[0].is_empty() {
+        return Err(CausalForestError::InvalidInput(
+            "x must be non-empty for CLAN".to_string(),
+        ));
+    }
     let p = x[0].len();
+    for (i, row) in x.iter().enumerate() {
+        if row.len() != p {
+            return Err(CausalForestError::DimensionMismatch(format!(
+                "x row {i} len != {p} in CLAN"
+            )));
+        }
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err(CausalForestError::InvalidInput(format!(
+                "non-finite covariate in CLAN row {i}"
+            )));
+        }
+    }
     let g_idx = assign_quantile_groups(tau_hat, n_groups)?;
     let mut group_obs = vec![Vec::new(); n_groups];
     for (i, &g) in g_idx.iter().enumerate() {
@@ -768,6 +844,13 @@ pub fn rank_average_treatment_effect(
         return Err(CausalForestError::InvalidInput(
             "RATE requires matching dr_scores and priorities with n >= 5".to_string(),
         ));
+    }
+    for (i, (&g, &pr)) in dr_scores.iter().zip(priorities.iter()).enumerate() {
+        if !g.is_finite() || !pr.is_finite() {
+            return Err(CausalForestError::InvalidInput(format!(
+                "non-finite dr_scores or priorities at index {i} in RATE"
+            )));
+        }
     }
     let cluster_idx = match clusters {
         Some(c) => Some(ClusterIndex::from_ids(c, n)?),

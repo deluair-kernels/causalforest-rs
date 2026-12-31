@@ -125,7 +125,16 @@ fn test_cli_causal_cate_policy_and_ingest_end_to_end() {
         .expect("run ingest arrow");
     assert!(out_ing2.status.success());
 
-    // 5. Error exit code check
+    // 5. Empty matrix JSON returns clean non-zero error exit (no panic)
+    let empty_json = dir.join("empty.json");
+    fs::write(&empty_json, "{\"x\": [], \"y\": []}").expect("write empty");
+    let empty_bench = Command::new(bin)
+        .args(["bench", "--input", empty_json.to_str().expect("empty")])
+        .output()
+        .expect("run empty bench");
+    assert!(!empty_bench.status.success());
+
+    // 6. Error exit code check
     let bad = Command::new(bin)
         .args(["unknown-cmd"])
         .output()

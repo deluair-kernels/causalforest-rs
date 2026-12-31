@@ -216,6 +216,10 @@ fn read_i64(buf: &[u8], pos: usize) -> Result<i64> {
     ]))
 }
 
+const MAX_PAGE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PAGE_VALUES: usize = 64 * 1024 * 1024;
+const MAX_INIT_CAP: usize = 1_048_576;
+
 fn fb_field_pos(buf: &[u8], table_pos: usize, field_idx: usize) -> Result<Option<usize>> {
     let vtable_rel = read_i32(buf, table_pos)?;
     let vtable_pos_isize = table_pos as isize - vtable_rel as isize;
@@ -234,7 +238,11 @@ fn fb_field_pos(buf: &[u8], table_pos: usize, field_idx: usize) -> Result<Option
     if off == 0 {
         Ok(None)
     } else {
-        Ok(Some(table_pos + off))
+        table_pos
+            .checked_add(off)
+            .filter(|&p| p <= buf.len())
+            .ok_or_else(|| CausalForestError::IoError("FlatBuffer field out of bounds".to_string()))
+            .map(Some)
     }
 }
 
@@ -243,7 +251,13 @@ fn fb_read_table_ref(buf: &[u8], table_pos: usize, field_idx: usize) -> Result<O
         return Ok(None);
     };
     let rel = read_u32(buf, pos)? as usize;
-    Ok(Some(pos + rel))
+    let target = pos
+        .checked_add(rel)
+        .filter(|&t| t + 4 <= buf.len())
+        .ok_or_else(|| {
+            CausalForestError::IoError("FlatBuffer table ref out of bounds".to_string())
+        })?;
+    Ok(Some(target))
 }
 
 fn fb_read_string(buf: &[u8], table_pos: usize, field_idx: usize) -> Result<Option<String>> {
@@ -251,10 +265,18 @@ fn fb_read_string(buf: &[u8], table_pos: usize, field_idx: usize) -> Result<Opti
         return Ok(None);
     };
     let rel = read_u32(buf, pos)? as usize;
-    let str_pos = pos + rel;
+    let str_pos = pos.checked_add(rel).ok_or_else(|| {
+        CausalForestError::IoError("FlatBuffer string offset overflow".to_string())
+    })?;
     let len = read_u32(buf, str_pos)? as usize;
+    let start = str_pos.checked_add(4).ok_or_else(|| {
+        CausalForestError::IoError("FlatBuffer string start overflow".to_string())
+    })?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| CausalForestError::IoError("FlatBuffer string end overflow".to_string()))?;
     let bytes = buf
-        .get(str_pos + 4..str_pos + 4 + len)
+        .get(start..end)
         .ok_or_else(|| CausalForestError::IoError("truncated FlatBuffer string".to_string()))?;
     let s = std::str::from_utf8(bytes)
         .map_err(|_| CausalForestError::IoError("invalid UTF-8 in Arrow string".to_string()))?;
@@ -305,9 +327,17 @@ fn fb_read_vector_pos(
         return Ok(None);
     };
     let rel = read_u32(buf, pos)? as usize;
-    let vec_pos = pos + rel;
+    let vec_pos = pos.checked_add(rel).ok_or_else(|| {
+        CausalForestError::IoError("FlatBuffer vector offset overflow".to_string())
+    })?;
     let len = read_u32(buf, vec_pos)? as usize;
-    Ok(Some((vec_pos + 4, len)))
+    let start = vec_pos
+        .checked_add(4)
+        .filter(|&s| s <= buf.len())
+        .ok_or_else(|| {
+            CausalForestError::IoError("FlatBuffer vector start out of bounds".to_string())
+        })?;
+    Ok(Some((start, len)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -336,11 +366,27 @@ fn parse_arrow_schema_fields(buf: &[u8], schema_pos: usize) -> Result<Vec<ArrowF
             "Arrow Schema missing fields vector".to_string(),
         ));
     };
+    let byte_span = len
+        .checked_mul(4)
+        .and_then(|b| vec_start.checked_add(b))
+        .ok_or_else(|| {
+            CausalForestError::IoError("Arrow Schema fields vector overflow".to_string())
+        })?;
+    if byte_span > buf.len() {
+        return Err(CausalForestError::IoError(
+            "Arrow Schema fields vector exceeds buffer bounds".to_string(),
+        ));
+    }
     let mut fields = Vec::with_capacity(len);
     for i in 0..len {
         let elem_pos = vec_start + 4 * i;
         let rel = read_u32(buf, elem_pos)? as usize;
-        let field_pos = elem_pos + rel;
+        let field_pos = elem_pos
+            .checked_add(rel)
+            .filter(|&p| p + 4 <= buf.len())
+            .ok_or_else(|| {
+                CausalForestError::IoError("Arrow field offset out of bounds".to_string())
+            })?;
         let name = fb_read_string(buf, field_pos, 0)?.unwrap_or_else(|| format!("col_{i}"));
         // Field.type_type = field 2, Field.type = field 3
         let type_type = fb_read_u8(buf, field_pos, 2, 0)?;
@@ -425,21 +471,39 @@ fn read_arrow_ipc(bytes: &[u8]) -> Result<ColumnTable> {
             ));
         }
         let meta_len = meta_len as usize;
+        let meta_end = pos.checked_add(meta_len).ok_or_else(|| {
+            CausalForestError::IoError("Arrow message length overflow".to_string())
+        })?;
         let meta_buf = bytes
-            .get(pos..pos + meta_len)
+            .get(pos..meta_end)
             .ok_or_else(|| CausalForestError::IoError("truncated Arrow message".to_string()))?;
-        pos += meta_len;
+        pos = meta_end;
         while !pos.is_multiple_of(8) {
             pos += 1;
         }
 
         let root_off = read_u32(meta_buf, 0)? as usize;
+        if root_off + 4 > meta_buf.len() {
+            return Err(CausalForestError::IoError(
+                "Arrow message root offset out of bounds".to_string(),
+            ));
+        }
         let header_type = fb_read_u8(meta_buf, root_off, 1, 0)?;
-        let body_length = fb_read_i64(meta_buf, root_off, 3, 0)?.max(0) as usize;
+        let body_length_i64 = fb_read_i64(meta_buf, root_off, 3, 0)?;
+        if body_length_i64 < 0 {
+            return Err(CausalForestError::IoError(
+                "negative Arrow message bodyLength".to_string(),
+            ));
+        }
+        let body_length = usize::try_from(body_length_i64)
+            .map_err(|_| CausalForestError::IoError("Arrow bodyLength overflow".to_string()))?;
+        let body_end = pos.checked_add(body_length).ok_or_else(|| {
+            CausalForestError::IoError("Arrow batch body end overflow".to_string())
+        })?;
         let body_buf = bytes
-            .get(pos..pos + body_length)
+            .get(pos..body_end)
             .ok_or_else(|| CausalForestError::IoError("truncated Arrow batch body".to_string()))?;
-        pos += body_length;
+        pos = body_end;
 
         match header_type {
             // 1 = Schema
@@ -465,7 +529,9 @@ fn read_arrow_ipc(bytes: &[u8]) -> Result<ColumnTable> {
                         "negative Arrow RecordBatch length".to_string(),
                     ));
                 }
-                let n_rows = batch_len as usize;
+                let n_rows = usize::try_from(batch_len).map_err(|_| {
+                    CausalForestError::IoError("Arrow RecordBatch length overflow".to_string())
+                })?;
                 // RecordBatch.nodes (field 1) = vector of struct FieldNode { length: i64, null_count: i64 } (16B each)
                 let (nodes_pos, n_nodes) =
                     fb_read_vector_pos(meta_buf, rb_pos, 1)?.ok_or_else(|| {
@@ -476,6 +542,23 @@ fn read_arrow_ipc(bytes: &[u8]) -> Result<ColumnTable> {
                     fb_read_vector_pos(meta_buf, rb_pos, 2)?.ok_or_else(|| {
                         CausalForestError::IoError("RecordBatch missing buffers".to_string())
                     })?;
+                let nodes_end = n_nodes
+                    .checked_mul(16)
+                    .and_then(|b| nodes_pos.checked_add(b))
+                    .ok_or_else(|| {
+                        CausalForestError::IoError("Arrow nodes vector overflow".to_string())
+                    })?;
+                let bufs_end = n_bufs
+                    .checked_mul(16)
+                    .and_then(|b| bufs_pos.checked_add(b))
+                    .ok_or_else(|| {
+                        CausalForestError::IoError("Arrow buffers vector overflow".to_string())
+                    })?;
+                if nodes_end > meta_buf.len() || bufs_end > meta_buf.len() {
+                    return Err(CausalForestError::IoError(
+                        "Arrow RecordBatch descriptors exceed metadata bounds".to_string(),
+                    ));
+                }
                 if n_nodes != flds.len() {
                     return Err(CausalForestError::DimensionMismatch(format!(
                         "Arrow RecordBatch node count {} != schema fields {}",
@@ -494,6 +577,11 @@ fn read_arrow_ipc(bytes: &[u8]) -> Result<ColumnTable> {
                 for (col_idx, fld) in flds.iter().enumerate() {
                     let node_off = nodes_pos + col_idx * 16;
                     let null_count = read_i64(meta_buf, node_off + 8)?;
+                    if null_count < 0 {
+                        return Err(CausalForestError::IoError(
+                            "negative Arrow FieldNode null_count".to_string(),
+                        ));
+                    }
                     if buf_idx + 2 > n_bufs {
                         return Err(CausalForestError::IoError(
                             "insufficient Arrow Buffer descriptors".to_string(),
@@ -503,13 +591,42 @@ fn read_arrow_ipc(bytes: &[u8]) -> Result<ColumnTable> {
                     let data_buf_desc = bufs_pos + (buf_idx + 1) * 16;
                     buf_idx += 2;
 
-                    let val_off = read_i64(meta_buf, val_buf_desc)? as usize;
-                    let val_len = read_i64(meta_buf, val_buf_desc + 8)? as usize;
-                    let data_off = read_i64(meta_buf, data_buf_desc)? as usize;
-                    let data_len = read_i64(meta_buf, data_buf_desc + 8)? as usize;
+                    let val_off_i64 = read_i64(meta_buf, val_buf_desc)?;
+                    let val_len_i64 = read_i64(meta_buf, val_buf_desc + 8)?;
+                    let data_off_i64 = read_i64(meta_buf, data_buf_desc)?;
+                    let data_len_i64 = read_i64(meta_buf, data_buf_desc + 8)?;
+                    if val_off_i64 < 0 || val_len_i64 < 0 || data_off_i64 < 0 || data_len_i64 < 0 {
+                        return Err(CausalForestError::IoError(
+                            "negative Arrow Buffer offset or length".to_string(),
+                        ));
+                    }
+                    let val_off = usize::try_from(val_off_i64).map_err(|_| {
+                        CausalForestError::IoError("Arrow val_off overflow".to_string())
+                    })?;
+                    let val_len = usize::try_from(val_len_i64).map_err(|_| {
+                        CausalForestError::IoError("Arrow val_len overflow".to_string())
+                    })?;
+                    let data_off = usize::try_from(data_off_i64).map_err(|_| {
+                        CausalForestError::IoError("Arrow data_off overflow".to_string())
+                    })?;
+                    let data_len = usize::try_from(data_len_i64).map_err(|_| {
+                        CausalForestError::IoError("Arrow data_len overflow".to_string())
+                    })?;
+
+                    let val_end = val_off.checked_add(val_len).ok_or_else(|| {
+                        CausalForestError::IoError("Arrow val_off+val_len overflow".to_string())
+                    })?;
+                    let data_end = data_off.checked_add(data_len).ok_or_else(|| {
+                        CausalForestError::IoError("Arrow data_off+data_len overflow".to_string())
+                    })?;
 
                     let val_slice = if null_count > 0 && val_len > 0 {
-                        Some(body_buf.get(val_off..val_off + val_len).ok_or_else(|| {
+                        if n_rows.div_ceil(8) > val_len {
+                            return Err(CausalForestError::IoError(
+                                "Arrow validity bitmap smaller than n_rows".to_string(),
+                            ));
+                        }
+                        Some(body_buf.get(val_off..val_end).ok_or_else(|| {
                             CausalForestError::IoError(
                                 "truncated Arrow validity bitmap".to_string(),
                             )
@@ -517,10 +634,30 @@ fn read_arrow_ipc(bytes: &[u8]) -> Result<ColumnTable> {
                     } else {
                         None
                     };
-                    let data_slice =
-                        body_buf.get(data_off..data_off + data_len).ok_or_else(|| {
-                            CausalForestError::IoError("truncated Arrow data buffer".to_string())
-                        })?;
+                    let data_slice = body_buf.get(data_off..data_end).ok_or_else(|| {
+                        CausalForestError::IoError("truncated Arrow data buffer".to_string())
+                    })?;
+
+                    let required_data_bytes = match fld.dtype {
+                        ArrowColType::Float64 | ArrowColType::Int64 | ArrowColType::UInt64 => {
+                            n_rows.checked_mul(8)
+                        }
+                        ArrowColType::Float32 | ArrowColType::Int32 | ArrowColType::UInt32 => {
+                            n_rows.checked_mul(4)
+                        }
+                        ArrowColType::Int16 => n_rows.checked_mul(2),
+                        ArrowColType::Int8 => Some(n_rows),
+                        ArrowColType::Bool => Some(n_rows.div_ceil(8)),
+                    }
+                    .ok_or_else(|| {
+                        CausalForestError::IoError("Arrow column byte size overflow".to_string())
+                    })?;
+                    if required_data_bytes > data_slice.len() {
+                        return Err(CausalForestError::IoError(format!(
+                            "Arrow data buffer too small for {n_rows} rows in column '{}'",
+                            fld.name
+                        )));
+                    }
 
                     let out_col = &mut columns[col_idx];
                     out_col.reserve(n_rows);
@@ -1002,17 +1139,22 @@ impl<'a> ThriftReader<'a> {
         let mut res = 0u64;
         let mut shift = 0u32;
         loop {
-            let b = self.read_u8()?;
-            res |= ((b & 0x7F) as u64) << shift;
-            if b & 0x80 == 0 {
-                return Ok(res);
-            }
-            shift += 7;
             if shift >= 64 {
                 return Err(CausalForestError::IoError(
                     "Thrift varint overflow".to_string(),
                 ));
             }
+            let b = self.read_u8()?;
+            if shift == 63 && (b & 0xFE) != 0 {
+                return Err(CausalForestError::IoError(
+                    "Thrift varint exceeds 64 bits".to_string(),
+                ));
+            }
+            res |= ((b & 0x7F) as u64) << shift;
+            if b & 0x80 == 0 {
+                return Ok(res);
+            }
+            shift += 7;
         }
     }
 
@@ -1027,12 +1169,17 @@ impl<'a> ThriftReader<'a> {
     }
 
     fn read_binary(&mut self) -> Result<&'a [u8]> {
-        let len = self.read_varint()? as usize;
+        let len = usize::try_from(self.read_varint()?)
+            .map_err(|_| CausalForestError::IoError("Thrift binary length overflow".to_string()))?;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| CausalForestError::IoError("Thrift binary end overflow".to_string()))?;
         let s = self
             .buf
-            .get(self.pos..self.pos + len)
+            .get(self.pos..end)
             .ok_or_else(|| CausalForestError::IoError("truncated Thrift binary".to_string()))?;
-        self.pos += len;
+        self.pos = end;
         Ok(s)
     }
 
@@ -1145,11 +1292,33 @@ struct ParquetColChunkMeta {
 
 type ParquetMetaTuple = (usize, Vec<(String, i32)>, Vec<Vec<ParquetColChunkMeta>>);
 
+fn parse_nonneg_i64(val: i64, field: &str) -> Result<usize> {
+    if val < 0 {
+        return Err(CausalForestError::IoError(format!(
+            "negative Parquet {field}: {val}"
+        )));
+    }
+    usize::try_from(val)
+        .map_err(|_| CausalForestError::IoError(format!("Parquet {field} overflow: {val}")))
+}
+
+fn parse_nonneg_i32(val: i32, field: &str) -> Result<usize> {
+    if val < 0 {
+        return Err(CausalForestError::IoError(format!(
+            "negative Parquet {field}: {val}"
+        )));
+    }
+    Ok(val as usize)
+}
+
 fn parse_parquet_metadata(buf: &[u8]) -> Result<ParquetMetaTuple> {
     let footer_len = read_u32(buf, buf.len() - 8)? as usize;
-    let footer_start = buf
+    let footer_end = buf
         .len()
-        .checked_sub(8 + footer_len)
+        .checked_sub(8)
+        .ok_or_else(|| CausalForestError::IoError("invalid Parquet file size".to_string()))?;
+    let footer_start = footer_end
+        .checked_sub(footer_len)
         .ok_or_else(|| CausalForestError::IoError("invalid Parquet footer length".to_string()))?;
     let mut tr = ThriftReader::new(buf, footer_start);
     let mut last = 0i16;
@@ -1162,6 +1331,11 @@ fn parse_parquet_metadata(buf: &[u8]) -> Result<ParquetMetaTuple> {
             2 => {
                 // schema: list<SchemaElement>
                 let (_, len) = tr.read_list_header()?;
+                if len > buf.len().saturating_sub(tr.pos) {
+                    return Err(CausalForestError::IoError(
+                        "Parquet schema list exceeds remaining bytes".to_string(),
+                    ));
+                }
                 for _ in 0..len {
                     let mut slast = 0i16;
                     let mut ptype: Option<i32> = None;
@@ -1185,16 +1359,26 @@ fn parse_parquet_metadata(buf: &[u8]) -> Result<ParquetMetaTuple> {
                     }
                 }
             }
-            3 => num_rows = tr.read_zigzag_i64()?.max(0) as usize,
+            3 => num_rows = parse_nonneg_i64(tr.read_zigzag_i64()?, "num_rows")?,
             4 => {
                 // row_groups: list<RowGroup>
                 let (_, n_rg) = tr.read_list_header()?;
+                if n_rg > buf.len().saturating_sub(tr.pos) {
+                    return Err(CausalForestError::IoError(
+                        "Parquet row_groups list exceeds remaining bytes".to_string(),
+                    ));
+                }
                 for _ in 0..n_rg {
                     let mut rlast = 0i16;
                     let mut rg_cols = Vec::new();
                     while let Some((rfid, rft)) = tr.read_field_header(&mut rlast)? {
                         if rfid == 1 {
                             let (_, n_cols) = tr.read_list_header()?;
+                            if n_cols > buf.len().saturating_sub(tr.pos) {
+                                return Err(CausalForestError::IoError(
+                                    "Parquet columns list exceeds remaining bytes".to_string(),
+                                ));
+                            }
                             for _ in 0..n_cols {
                                 let mut clast = 0i16;
                                 let mut chunk_meta: Option<ParquetColChunkMeta> = None;
@@ -1235,10 +1419,18 @@ fn parse_column_metadata(tr: &mut ThriftReader<'_>) -> Result<ParquetColChunkMet
         match fid {
             1 => phys_type = tr.read_zigzag_i32()?,
             4 => codec = tr.read_zigzag_i32()?,
-            5 => num_values = tr.read_zigzag_i64()?.max(0) as usize,
-            7 => total_compressed_size = tr.read_zigzag_i64()?.max(0) as usize,
-            9 => data_page_offset = tr.read_zigzag_i64()?.max(0) as usize,
-            11 => dictionary_page_offset = Some(tr.read_zigzag_i64()?.max(0) as usize),
+            5 => num_values = parse_nonneg_i64(tr.read_zigzag_i64()?, "num_values")?,
+            7 => {
+                total_compressed_size =
+                    parse_nonneg_i64(tr.read_zigzag_i64()?, "total_compressed_size")?
+            }
+            9 => data_page_offset = parse_nonneg_i64(tr.read_zigzag_i64()?, "data_page_offset")?,
+            11 => {
+                dictionary_page_offset = Some(parse_nonneg_i64(
+                    tr.read_zigzag_i64()?,
+                    "dictionary_page_offset",
+                )?)
+            }
             _ => tr.skip_field(ftype)?,
         }
     }
@@ -1253,6 +1445,11 @@ fn parse_column_metadata(tr: &mut ThriftReader<'_>) -> Result<ParquetColChunkMet
 }
 
 fn decompress_parquet_page(codec: i32, raw: &[u8], uncompressed_size: usize) -> Result<Vec<u8>> {
+    if uncompressed_size > MAX_PAGE_BYTES {
+        return Err(CausalForestError::IoError(format!(
+            "Parquet uncompressed page size {uncompressed_size} exceeds limit {MAX_PAGE_BYTES}"
+        )));
+    }
     match codec {
         0 => Ok(raw.to_vec()),
         2 => inflate_gzip(raw, uncompressed_size),
@@ -1274,7 +1471,8 @@ fn read_parquet(bytes: &[u8]) -> Result<ColumnTable> {
             "Parquet file has zero leaf columns".to_string(),
         ));
     }
-    let mut columns: Vec<Vec<f64>> = vec![Vec::with_capacity(num_rows); schema.len()];
+    let init_cap = num_rows.min(MAX_INIT_CAP);
+    let mut columns: Vec<Vec<f64>> = vec![Vec::with_capacity(init_cap); schema.len()];
 
     for rg in &row_groups {
         if rg.len() != schema.len() {
@@ -1285,7 +1483,18 @@ fn read_parquet(bytes: &[u8]) -> Result<ColumnTable> {
         for (col_idx, cm) in rg.iter().enumerate() {
             let mut dict: Option<Vec<f64>> = None;
             let start = cm.dictionary_page_offset.unwrap_or(cm.data_page_offset);
-            let end = (start + cm.total_compressed_size).min(bytes.len() - 8);
+            let max_end = bytes.len().saturating_sub(8);
+            if start > max_end {
+                return Err(CausalForestError::IoError(
+                    "Parquet page offset out of bounds".to_string(),
+                ));
+            }
+            let end = start
+                .checked_add(cm.total_compressed_size)
+                .ok_or_else(|| {
+                    CausalForestError::IoError("Parquet chunk end overflow".to_string())
+                })?
+                .min(max_end);
             let mut pos = start;
             let mut values_read = 0usize;
 
@@ -1301,14 +1510,23 @@ fn read_parquet(bytes: &[u8]) -> Result<ColumnTable> {
                 while let Some((fid, ftype)) = tr.read_field_header(&mut last)? {
                     match fid {
                         1 => page_type = tr.read_zigzag_i32()?,
-                        2 => uncomp_sz = tr.read_zigzag_i32()?.max(0) as usize,
-                        3 => comp_sz = tr.read_zigzag_i32()?.max(0) as usize,
+                        2 => {
+                            uncomp_sz =
+                                parse_nonneg_i32(tr.read_zigzag_i32()?, "uncompressed_page_size")?
+                        }
+                        3 => {
+                            comp_sz =
+                                parse_nonneg_i32(tr.read_zigzag_i32()?, "compressed_page_size")?
+                        }
                         5 => {
                             // DataPageHeader
                             let mut dlast = 0i16;
                             while let Some((dfid, dft)) = tr.read_field_header(&mut dlast)? {
                                 match dfid {
-                                    1 => page_n_vals = tr.read_zigzag_i32()?.max(0) as usize,
+                                    1 => {
+                                        page_n_vals =
+                                            parse_nonneg_i32(tr.read_zigzag_i32()?, "num_values")?
+                                    }
                                     2 => encoding = tr.read_zigzag_i32()?,
                                     _ => tr.skip_field(dft)?,
                                 }
@@ -1319,7 +1537,8 @@ fn read_parquet(bytes: &[u8]) -> Result<ColumnTable> {
                             let mut dlast = 0i16;
                             while let Some((dfid, dft)) = tr.read_field_header(&mut dlast)? {
                                 if dfid == 1 {
-                                    page_n_vals = tr.read_zigzag_i32()?.max(0) as usize;
+                                    page_n_vals =
+                                        parse_nonneg_i32(tr.read_zigzag_i32()?, "dict_num_values")?;
                                 } else {
                                     tr.skip_field(dft)?;
                                 }
@@ -1328,10 +1547,13 @@ fn read_parquet(bytes: &[u8]) -> Result<ColumnTable> {
                         _ => tr.skip_field(ftype)?,
                     }
                 }
-                let payload = bytes.get(tr.pos..tr.pos + comp_sz).ok_or_else(|| {
+                let payload_end = tr.pos.checked_add(comp_sz).ok_or_else(|| {
+                    CausalForestError::IoError("Parquet page size overflow".to_string())
+                })?;
+                let payload = bytes.get(tr.pos..payload_end).ok_or_else(|| {
                     CausalForestError::IoError("truncated Parquet page payload".to_string())
                 })?;
-                pos = tr.pos + comp_sz;
+                pos = payload_end;
                 let raw = decompress_parquet_page(cm.codec, payload, uncomp_sz)?;
 
                 if page_type == 2 {
@@ -1389,6 +1611,15 @@ fn parquet_phys_size(phys_type: i32) -> Result<usize> {
 }
 
 fn decode_parquet_plain(phys_type: i32, raw: &[u8], n: usize) -> Result<Vec<f64>> {
+    let elem_sz = parquet_phys_size(phys_type)?;
+    let req_bytes = n
+        .checked_mul(elem_sz)
+        .ok_or_else(|| CausalForestError::IoError("Parquet PLAIN size overflow".to_string()))?;
+    if req_bytes > raw.len() {
+        return Err(CausalForestError::IoError(
+            "truncated Parquet PLAIN page payload".to_string(),
+        ));
+    }
     let mut out = Vec::with_capacity(n);
     match phys_type {
         1 => {
@@ -1437,22 +1668,47 @@ fn decode_parquet_plain(phys_type: i32, raw: &[u8], n: usize) -> Result<Vec<f64>
 }
 
 fn decode_parquet_rle_dict(raw: &[u8], n: usize, dict: &[f64]) -> Result<Vec<f64>> {
-    if raw.is_empty() {
+    if raw.is_empty() || n == 0 {
         return Ok(Vec::new());
     }
+    if n > MAX_PAGE_VALUES {
+        return Err(CausalForestError::IoError(format!(
+            "Parquet page value count {n} exceeds limit {MAX_PAGE_VALUES}"
+        )));
+    }
+    if dict.is_empty() {
+        return Err(CausalForestError::IoError(
+            "Parquet dictionary is empty".to_string(),
+        ));
+    }
     let bit_width = raw[0] as usize;
+    if bit_width > 32 {
+        return Err(CausalForestError::IoError(format!(
+            "Parquet RLE bit_width {bit_width} exceeds 32"
+        )));
+    }
     let mut pos = 1usize;
-    let mut indices = Vec::with_capacity(n);
+    let mut indices = Vec::with_capacity(n.min(MAX_INIT_CAP));
     while indices.len() < n && pos < raw.len() {
         // Unsigned varint header
         let mut header = 0u64;
         let mut shift = 0u32;
         loop {
+            if shift >= 64 {
+                return Err(CausalForestError::IoError(
+                    "Parquet RLE header varint overflow".to_string(),
+                ));
+            }
             let b = raw
                 .get(pos)
                 .copied()
                 .ok_or_else(|| CausalForestError::IoError("truncated RLE header".to_string()))?;
             pos += 1;
+            if shift == 63 && (b & 0xFE) != 0 {
+                return Err(CausalForestError::IoError(
+                    "Parquet RLE header varint exceeds 64 bits".to_string(),
+                ));
+            }
             header |= ((b & 0x7F) as u64) << shift;
             if b & 0x80 == 0 {
                 break;
@@ -1461,44 +1717,55 @@ fn decode_parquet_rle_dict(raw: &[u8], n: usize, dict: &[f64]) -> Result<Vec<f64
         }
         if header & 1 == 1 {
             // Bit-packed run of (header >> 1) * 8 values
-            let groups = (header >> 1) as usize;
-            let total_bits = groups * 8 * bit_width;
+            let groups = usize::try_from(header >> 1).map_err(|_| {
+                CausalForestError::IoError("Parquet RLE groups overflow".to_string())
+            })?;
+            let total_values = groups.checked_mul(8).ok_or_else(|| {
+                CausalForestError::IoError("Parquet RLE run length overflow".to_string())
+            })?;
+            let total_bits = total_values.checked_mul(bit_width).ok_or_else(|| {
+                CausalForestError::IoError("Parquet RLE bit length overflow".to_string())
+            })?;
             let byte_len = total_bits.div_ceil(8);
+            let run_end = pos.checked_add(byte_len).ok_or_else(|| {
+                CausalForestError::IoError("Parquet RLE byte offset overflow".to_string())
+            })?;
             let run_bytes = raw
-                .get(pos..pos + byte_len)
+                .get(pos..run_end)
                 .ok_or_else(|| CausalForestError::IoError("truncated bitpacked RLE".to_string()))?;
-            pos += byte_len;
+            pos = run_end;
             let mut bit_off = 0usize;
-            for _ in 0..(groups * 8) {
+            for _ in 0..total_values {
                 if indices.len() == n {
                     break;
                 }
-                let mut val = 0usize;
+                let mut val = 0u64;
                 for b_idx in 0..bit_width {
                     let byte = run_bytes[(bit_off + b_idx) / 8];
                     let bit = (byte >> ((bit_off + b_idx) % 8)) & 1;
-                    val |= (bit as usize) << b_idx;
+                    val |= (bit as u64) << b_idx;
                 }
                 bit_off += bit_width;
-                indices.push(val);
+                indices.push(val as usize);
             }
         } else {
-            let count = (header >> 1) as usize;
+            let count = usize::try_from(header >> 1).map_err(|_| {
+                CausalForestError::IoError("Parquet RLE repeat count overflow".to_string())
+            })?;
             let byte_width = bit_width.div_ceil(8);
+            let val_end = pos.checked_add(byte_width).ok_or_else(|| {
+                CausalForestError::IoError("Parquet RLE repeat offset overflow".to_string())
+            })?;
             let val_bytes = raw
-                .get(pos..pos + byte_width)
+                .get(pos..val_end)
                 .ok_or_else(|| CausalForestError::IoError("truncated RLE repeat".to_string()))?;
-            pos += byte_width;
-            let mut val = 0usize;
+            pos = val_end;
+            let mut val = 0u64;
             for (i, &b) in val_bytes.iter().enumerate() {
-                val |= (b as usize) << (8 * i);
+                val |= (b as u64) << (8 * i);
             }
-            for _ in 0..count {
-                if indices.len() == n {
-                    break;
-                }
-                indices.push(val);
-            }
+            let take = count.min(n - indices.len());
+            indices.extend(std::iter::repeat_n(val as usize, take));
         }
     }
     let mut out = Vec::with_capacity(indices.len());
@@ -1592,10 +1859,13 @@ impl<'a> BitStream<'a> {
     fn read_aligned_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         self.align_byte();
         let idx = self.bit_pos / 8;
-        let s = self.bytes.get(idx..idx + n).ok_or_else(|| {
+        let end = idx.checked_add(n).ok_or_else(|| {
+            CausalForestError::IoError("stored DEFLATE length overflow".to_string())
+        })?;
+        let s = self.bytes.get(idx..end).ok_or_else(|| {
             CausalForestError::IoError("truncated stored DEFLATE block".to_string())
         })?;
-        self.bit_pos += n * 8;
+        self.bit_pos = end * 8;
         Ok(s)
     }
 }
@@ -1686,7 +1956,7 @@ fn inflate_deflate(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     ];
 
     let mut bs = BitStream::new(input);
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(expected_len.min(MAX_INIT_CAP));
 
     loop {
         let bfinal = bs.read_bits(1)?;
@@ -1698,6 +1968,11 @@ fn inflate_deflate(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
                 if len != !nlen {
                     return Err(CausalForestError::IoError(
                         "corrupt DEFLATE stored block length".to_string(),
+                    ));
+                }
+                if out.len() + len as usize > MAX_PAGE_BYTES {
+                    return Err(CausalForestError::IoError(
+                        "DEFLATE output exceeds MAX_PAGE_BYTES".to_string(),
                     ));
                 }
                 out.extend_from_slice(bs.read_aligned_bytes(len as usize)?);
@@ -1755,6 +2030,11 @@ fn inflate_deflate(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
                             }
                         }
                     }
+                    if all_lens.len() > hlit + hdist {
+                        return Err(CausalForestError::IoError(
+                            "DEFLATE Huffman code lengths overflow table".to_string(),
+                        ));
+                    }
                     let (ll, dl) = all_lens.split_at(hlit);
                     (HuffTree::from_lengths(ll)?, HuffTree::from_lengths(dl)?)
                 };
@@ -1762,6 +2042,11 @@ fn inflate_deflate(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
                 loop {
                     let sym = lit_tree.decode(&mut bs)?;
                     if sym < 256 {
+                        if out.len() >= MAX_PAGE_BYTES {
+                            return Err(CausalForestError::IoError(
+                                "DEFLATE output exceeds MAX_PAGE_BYTES".to_string(),
+                            ));
+                        }
                         out.push(sym as u8);
                     } else if sym == 256 {
                         break;
@@ -1785,6 +2070,11 @@ fn inflate_deflate(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
                         if dist == 0 || dist > out.len() {
                             return Err(CausalForestError::IoError(
                                 "invalid DEFLATE back-reference distance".to_string(),
+                            ));
+                        }
+                        if out.len() + length > MAX_PAGE_BYTES {
+                            return Err(CausalForestError::IoError(
+                                "DEFLATE output exceeds MAX_PAGE_BYTES".to_string(),
                             ));
                         }
                         for _ in 0..length {
